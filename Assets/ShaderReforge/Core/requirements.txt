@@ -1,0 +1,2 @@
+# Native UnityFS/DXBC pipeline uses only Python standard library.
+# Optional alternative reader: requirements-modern.txt

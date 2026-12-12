@@ -1,0 +1,6 @@
+{
+  "name": "ShaderReforge.Editor",
+  "rootNamespace": "ShaderReforge.Editor",
+  "includePlatforms": ["Editor"],
+  "references": []
+}

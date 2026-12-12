@@ -1,0 +1,230 @@
+"""Exact desktop variant domains. No invented stages or missing combinations."""
+import itertools, re, math
+STEREO={'UNITY_SINGLE_PASS_STEREO','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON'}
+class VariantError(ValueError): pass
+
+def require(ok, message):
+    if not ok: raise VariantError(message)
+
+def key(v):return frozenset(v['keywords_from_pass'])
+
+def stage_table(variants, stage):
+    table={}
+    for v in variants:
+        if v['stage']!=stage or key(v)&STEREO: continue
+        k=key(v)
+        require(all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',s) and s not in ('_','__') for s in k), 'unresolved or invalid keyword')
+        require(v['binding_status']=='MATCHED' and len(v['candidates'])==1,'unresolved stage variant')
+        if k in table:
+            old=table[k]
+            require(old['candidates']==v['candidates'] and old['bindings']==v['bindings'],'conflicting hardware-tier variants')
+        else:table[k]=v
+    require(table,'missing desktop '+stage)
+    return table
+
+def factor_domain(domain, scopes):
+    """Infer mutually exclusive groups; prove exact Cartesian equality before emitting."""
+    require(domain,'empty keyword domain')
+    fixed=set.intersection(*(set(k) for k in domain)); keys=set.union(*(set(k) for k in domain))-fixed
+    edges={k:{j for j in keys-{k} if not any({k,j}<=v for v in domain)} for k in keys}
+    groups=[]; remaining=set(keys)
+    while remaining:
+        start=min(remaining); component={start}; todo=[start]
+        while todo:
+            for k in edges[todo.pop()]-component:component.add(k);todo.append(k)
+        require(all(component-{k}<=edges[k] for k in component),'sparse keyword domain (nonexclusive dependencies)')
+        remaining-=component
+        require(len({scopes.get(k,'global') for k in component})==1,'mixed local/global keyword group')
+        choices=[frozenset([k]) for k in sorted(component)]
+        if any(not (component&k) for k in domain):choices.insert(0,frozenset())
+        groups.append((scopes.get(start,'global'),choices))
+    count=1
+    for _,choices in groups:count*=len(choices)
+    require(count==len(domain),'sparse keyword domain (missing combinations)')
+    expected={frozenset(fixed).union(*c) for c in itertools.product(*(choices for _,choices in groups))}
+    require(expected==set(domain),'sparse keyword domain (missing combinations)')
+    return fixed,groups
+
+def sparse_groups(domain, scopes, limit=4096, research_default=False):
+    """An explicitly partial domain: cover every observed combination, never
+    coalesce co-occurring keywords. Group only pairwise exclusive same-scope
+    keywords. The Cartesian excess is rejected by the emitted #error branch.
+    No claim is made about Unity's runtime selection or missing bytecode.
+    """
+    require(domain,'empty keyword domain')
+    fixed=set.intersection(*(set(k) for k in domain)); keys=set.union(*(set(k) for k in domain))-fixed
+    require(not any(k.startswith('UNITY_PASS_') for k in keys),'dynamic implicit Unity pass keyword')
+    edges={k:{j for j in keys-{k} if scopes.get(k,'global')==scopes.get(j,'global') and not any({k,j}<=v for v in domain)} for k in keys}
+    # Deterministic clique partition. A keyword appears in exactly one group.
+    remaining=set(keys); groups=[]
+    while remaining:
+        start=min(remaining,key=lambda k:(-len(edges[k]&remaining),k)); component={start}
+        for k in sorted(remaining-{start},key=lambda k:(-len(edges[k]&remaining),k)):
+            if component<=edges[k]:component.add(k)
+        remaining-=component
+        choices=[frozenset([k]) for k in sorted(component)]
+        if any(not (component&k) for k in domain):choices.insert(0,frozenset())
+        groups.append((scopes.get(start,'global'),choices))
+    count=1
+    for _,choices in groups:count*=len(choices)
+    require(count<=limit,'sparse keyword expansion exceeds limit')
+    expected={frozenset(fixed).union(*c) for c in itertools.product(*(choices for _,choices in groups))}
+    require(set(domain)<=expected,'sparse keyword coverage incomplete')
+    # If the pragma-default combination is absent, do not import an asset
+    # whose first variant necessarily hits the explicit error branch.
+    if research_default:
+        # Only for offline research: pick an observed representative;
+        # Unity actual default selection is not qualified.
+        selected=min(domain,key=lambda k:(bool(k&{'INSTANCING_ON','PROCEDURAL_INSTANCING_ON'}),len(k),tuple(sorted(k))))
+        groups=[(scope,sorted(choices,key=lambda c:c!=(selected & frozenset().union(*choices)))) if not any(c&{'INSTANCING_ON','PROCEDURAL_INSTANCING_ON'} for c in choices) else (scope,choices) for scope,choices in groups]
+    first=frozenset(fixed).union(*(choices[0] for _,choices in groups))
+    require(first in domain,'sparse pragma-default combination absent')
+    return fixed,groups,expected-set(domain)
+
+def expanded_domain(fixed,groups):
+    return {frozenset(fixed).union(*c) for c in itertools.product(*(choices for _,choices in groups))}
+
+
+def scopes_from_pass(pa, variants):
+    names=pa.get('m_NameIndices',[])
+    if isinstance(names,dict):names=list(names.items())
+    names={int(x['second'] if isinstance(x,dict) else x[1]):str(x['first'] if isinstance(x,dict) else x[0]) for x in names}
+    scopes={}
+    for v in variants:
+        if v['variant']<0 or key(v)&STEREO:continue
+        sp=pa[v['stage']]['m_SubPrograms'][v['variant']]
+        for field,scope in [('m_KeywordIndices','global'),('m_GlobalKeywordIndices','global'),('m_LocalKeywordIndices','local')]:
+            for idx in sp.get(field,[]):
+                k=names.get(idx)
+                require(k is not None,'unresolved keyword scope')
+                require(k not in scopes or scopes[k]==scope,'conflicting keyword scope '+k)
+                scopes[k]=scope
+    return scopes
+
+def paired_domain(variants,allow_tessellation=False):
+    stages=['progVertex','progFragment']
+    if allow_tessellation and any(v['stage'] in ('progHull','progDomain') for v in variants):stages+=['progHull','progDomain']
+    if any(v['stage']=='progGeometry' for v in variants):stages.append('progGeometry')
+    tables=[stage_table(variants,stage) for stage in stages]
+    keys=[set().union(*table) for table in tables]
+    # One observed stage must explicitly provide the complete keyword domain.
+    # Its projection must equal each other stage domain. Never Cartesian-join
+    # independent stage variants for which no complete pair/triple was observed.
+    for i,table in enumerate(tables):
+        if all(k<=keys[i] and {v&k for v in table}==set(other) for k,other in zip(keys,tables)):
+            domain={v:tuple(other[v&k] for k,other in zip(keys,tables)) for v in table}
+            require(len(domain)<=4096,'variant domain too large');return domain
+    raise VariantError('unpaired desktop variants')
+
+
+# Research model derived from repeatable projections of the saved 2021 D3D11
+# corpus. The target Unity compiler's actual expansion is NOT certified.
+# Only use when explicitly requested, keep such exports out of automatic A/B.
+FWDADD_KEYS=frozenset('POINT DIRECTIONAL SPOT POINT_COOKIE DIRECTIONAL_COOKIE SHADOWS_DEPTH SHADOWS_SCREEN SHADOWS_CUBE SHADOWS_SOFT SHADOWS_SHADOWMASK LIGHTMAP_SHADOW_MIXING'.split())
+FWDBASE_KEYS=frozenset('DIRECTIONAL LIGHTMAP_ON DIRLIGHTMAP_COMBINED DYNAMICLIGHTMAP_ON LIGHTMAP_SHADOW_MIXING VERTEXLIGHT_ON LIGHTPROBE_SH SHADOWS_SCREEN SHADOWS_SHADOWMASK'.split())
+
+def _fwdadd_model():
+    out=set()
+    for light,shadow in [('DIRECTIONAL','SHADOWS_SCREEN'),('DIRECTIONAL_COOKIE','SHADOWS_SCREEN'),('POINT','SHADOWS_CUBE'),('POINT_COOKIE','SHADOWS_CUBE'),('SPOT','SHADOWS_DEPTH')]:
+        out.update((frozenset([light]),frozenset([light,shadow])))
+        if shadow!='SHADOWS_SCREEN':out.add(frozenset([light,shadow,'SHADOWS_SOFT']))
+    return out
+
+def _fwdbase_model(alpha=False):
+    base=[(),('LIGHTMAP_ON',),('LIGHTMAP_ON','LIGHTPROBE_SH'),('LIGHTPROBE_SH',),('LIGHTPROBE_SH','VERTEXLIGHT_ON')]
+    if not alpha:base.append(('VERTEXLIGHT_ON',))
+    return {frozenset(('DIRECTIONAL',)+x+y) for x in base for y in ([()] if alpha else [(),('SHADOWS_SCREEN',)])}
+
+def native_domain(pa,domain,scopes,allow_partial=False):
+    tags=pa.get('m_State',{}).get('m_Tags',{}).get('tags',[])
+    if isinstance(tags,dict):tags=list(tags.items())
+    mode=next((str(b).upper() for a,b in ((t.get('first',''),t.get('second','')) if isinstance(t,dict) else t for t in tags) if str(a).upper()=='LIGHTMODE'),'')
+    models={'FORWARDADD':[('multi_compile_fwdadd_fullshadows',FWDADD_KEYS,_fwdadd_model())],
+            'FORWARDBASE':[('multi_compile_fwdbase',FWDBASE_KEYS,_fwdbase_model()),('multi_compile_fwdbasealpha',FWDBASE_KEYS-frozenset({'SHADOWS_SCREEN','SHADOWS_SHADOWMASK'}),_fwdbase_model(True))]}
+    seen=set().union(*domain)
+    for pragma,universe,model in models.get(mode,[]):
+        if not (universe&seen) or any(scopes.get(k,'global')!='global' for k in universe&seen):continue
+        skipped=universe-seen
+        expected={k for k in model if not k&skipped}
+        projected={k&universe for k in domain}
+        if not expected or expected!=projected:continue
+        rest={k-universe for k in domain}
+        try:fixed,groups=factor_domain(rest,scopes)
+        except VariantError:
+            if not allow_partial:continue
+            try:fixed,groups,_=sparse_groups(rest,scopes,limit=131072,research_default=True)
+            except VariantError:continue
+        native=('native:'+pragma+':'+','.join(sorted(skipped)),sorted(expected,key=lambda k:tuple(sorted(k))))
+        groups=[native]+groups
+        if allow_partial and len(expected)*math.prod(len(c) for _,c in groups[1:])>131072:continue
+        expanded=expanded_domain(fixed,groups)
+        if expanded==set(domain) or (allow_partial and set(domain)<=expanded):return fixed,groups
+    raise VariantError('native shortcut model does not cover exact observed domain')
+
+
+def plan(pa, variants, allow_sparse=False, allow_native=False):
+    domain=paired_domain(variants,allow_native)
+    scopes=scopes_from_pass(pa,variants)
+    try:fixed,groups=factor_domain(domain,scopes)
+    except VariantError as ex:
+        if not str(ex).startswith("sparse keyword domain"):raise
+        if allow_native:
+            try:fixed,groups=native_domain(pa,domain,scopes,allow_partial=allow_sparse)
+            except VariantError:
+                if not allow_sparse:raise ex
+                fixed,groups,_=sparse_groups(domain,scopes,limit=131072,research_default=True)
+        elif allow_sparse:fixed,groups,_=sparse_groups(domain,scopes)
+        else:raise
+    require(not any(k.startswith('UNITY_PASS_') for k in set().union(*domain)-fixed),'dynamic implicit Unity pass keyword')
+    return domain, fixed, groups
+
+def directives(fixed,groups):
+    result=[]
+    for scope,choices in groups:
+        if scope.startswith('native:'):
+            _,pragma,skips=scope.split(':',2)
+            result.append('#pragma '+pragma)
+            if skips:result.append('#pragma skip_variants '+' '.join(skips.split(',')))
+            continue
+        result.append('#pragma multi_compile'+('_local' if scope=='local' else '')+' '+' '.join(next(iter(k)) if k else '_' for k in choices))
+    for k in sorted(fixed):
+        if not k.startswith('UNITY_PASS_'):result.extend(['#ifndef '+k,'#define '+k+' 1','#endif'])
+    return result
+
+def fog_snapshot(state,dynamic):
+    # UnityCG deliberately undefines fog keywords in shadow/deferred/prepassbase.
+    # Save the observed selector before that include, without redefining Unity's macros.
+    tags=state.get('m_Tags',{});raw=tags.get('tags',[]) if isinstance(tags,dict) else []
+    if isinstance(raw,dict): raw=list(raw.items())
+    mode=next((str(b).upper() for a,b in ((t.get('first',''),t.get('second','')) if isinstance(t,dict) else t for t in raw) if str(a).upper()=='LIGHTMODE'),'')
+    # m_Tags representations vary by serialized version; inspect the same tag layout as reconstruct.tags.
+    aliases={k:'FACS_OBSERVED_'+k for k in sorted(dynamic & {'FOG_LINEAR','FOG_EXP','FOG_EXP2'})} if mode in ('SHADOWCASTER','DEFERRED','PREPASSBASE') else {}
+    result=[]
+    for key,alias in aliases.items():result.extend(['#if defined('+key+')','#define '+alias+' 1','#endif'])
+    return result,aliases
+
+def condition(k, dynamic, aliases=None):
+    aliases=aliases or {}
+    return ' && '.join(('' if n in k else '!')+'defined('+aliases.get(n,n)+')' for n in sorted(dynamic)) or '1'
+
+
+def inspect_domain(parsed, variants):
+    """Record exact pairs and logical constraints for later qualification. No source fabricated."""
+    result=[]
+    for si,sub in enumerate(parsed['m_SubShaders']):
+        for pi,pa in enumerate(sub['m_Passes']):
+            if pa.get('m_Type',0)!=0:continue
+            row={'subshader':si,'pass':pi,'name':pa.get('m_State',{}).get('m_Name','')}
+            vv=[v for v in variants if v['subshader']==si and v['pass']==pi]
+            try:
+                domain=paired_domain(vv);scopes=scopes_from_pass(pa,vv)
+                keys=set().union(*domain);fixed=set.intersection(*(set(k) for k in domain));dynamic=keys-fixed
+                row.update(scopes={k:scopes.get(k,'global') for k in sorted(keys)},fixed=sorted(fixed),
+                           observed=[dict(keywords=sorted(k),**{n:v['candidates'][0]['sha256'] for n,v in zip(('vertex','fragment','geometry'),stages)}) for k,stages in sorted(domain.items(),key=lambda x:tuple(sorted(x[0])))],
+                           implications=[{'if':a,'then':b} for a in sorted(dynamic) for b in sorted(dynamic-{a}) if all(a not in k or b in k for k in domain)],
+                           exclusions=[[a,b] for a in sorted(dynamic) for b in sorted(dynamic) if a<b and not any(a in k and b in k for k in domain)])
+                try:factor_domain(domain,scopes);row['status']='EXACT_CARTESIAN'
+                except VariantError as ex:row.update(status='SPARSE_BLOCKED',reason=str(ex))
+            except VariantError as ex:row.update(status='UNPAIRED',reason=str(ex))
+            result.append(row)
+    return {'scope':'Observed D3D11 non-stereo pairs, not a reconstruction of missing variants','passes':result}

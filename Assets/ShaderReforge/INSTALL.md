@@ -1,0 +1,21 @@
+# Install ShaderReforge
+
+1. Install Unity and Python 3.10 or later. This release was tested on Windows with Unity 2022.3.22f1.
+2. In a clean project choose **Assets → Import Package → Custom Package** and import all items. The Editor-only product installs to `Assets/ShaderReforge/`. Open **Tools → ShaderReforge**.
+3. If interpreter detection fails, set the path under **Python and export options**. The built-in reader uses the Python standard library. The optional UnityPy reader uses a separate installation into the same Python environment.
+4. Choose an input and use a new analysis directory for each run. **Choose a new project output** prepares another analysis directory. Subsequent runs on the same input add files to the existing project export.
+
+Turn off **Create recovered shaders in Assets** to write analysis only. Enable **Use legacy export paths and shader names** to use `Assets/FACSRecoveredShaders` and `FACS/Recovered/…`.
+
+The CLI entry point is `shaderreforge.py`. Run these commands from the installed Core folder:
+
+```text
+python shaderreforge.py --version
+python shaderreforge.py bundle -o analysis-a --shader-name "My/Shader" --export-project path/to/project
+python shaderreforge.py bundle -o analysis-legacy --export-project path/to/project --legacy-export
+python asset_browser.py discover "path/to/folder"
+```
+
+The first batch has an `ExportReport.json` in the input hash directory. Later batches have their own `Batch-…/ExportReport.json`. Earlier shader files and Unity .meta files stay in place. A project-level lock serializes ShaderReforge exports. Its file can remain after the process exits, which releases the lock.
+
+For earlier releases, see [Migration](MIGRATION.md).

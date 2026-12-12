@@ -1,0 +1,18 @@
+{
+  "inputSha256": "4ec489da893f086a21ad2a10d0e2796bb7c497a327246e1cf7218be92843e176",
+  "mapping": {
+    "0": "point_repeat",
+    "1": "linear_repeat",
+    "168": "point_mirror",
+    "169": "linear_mirror",
+    "170": "trilinear_mirror",
+    "2": "trilinear_repeat",
+    "252": "point_mirroronce",
+    "253": "linear_mirroronce",
+    "254": "trilinear_mirroronce",
+    "84": "point_clamp",
+    "85": "linear_clamp",
+    "86": "trilinear_clamp"
+  },
+  "version": "2019.4.31f1"
+}

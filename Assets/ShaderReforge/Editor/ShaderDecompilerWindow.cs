@@ -1,0 +1,604 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+
+namespace ShaderReforge.Editor
+{
+    internal sealed class ShaderDecompilerWindow : EditorWindow
+    {
+        private const string Pref = "ShaderReforge.";
+        private const string PreviousPref = "UnityShaderDecompiler.";
+        private const string LegacyPref = "FACS.StandaloneShaderDecompiler.";
+        private readonly List<Input> inputs = new List<Input>();
+        private readonly Queue<Job> jobs = new Queue<Job>();
+        private readonly List<string> exports = new List<string>();
+        private string output = "", python = "", external = "", search = "", inputFilter = "";
+        private string log = "", result = "", activity = "", resolvedPython = "", pythonSetting;
+        private string selectionFile, runOutput;
+        private bool exportProject = true, partial, settings, showLog, legacyExport;
+        private int completed, failures, totalJobs;
+        private Vector2 scroll, logScroll;
+        private Process process;
+        private ConcurrentQueue<(string line, bool error)> pending;
+        private Action<int, string> finished;
+        private readonly StringBuilder response = new StringBuilder();
+        private bool jsonResponse;
+
+        [Serializable] private sealed class Discovery { public Input[] inputs; public string[] errors; }
+        [Serializable] private sealed class Input
+        {
+            public string path, format;
+            [NonSerialized] public bool open, fallback;
+            [NonSerialized] public Outline outline;
+            [NonSerialized] public Dictionary<string, Selection> selected;
+        }
+        [Serializable] private sealed class Outline
+        {
+            public string format, unity, compressionLabel, metadataCompression, reader;
+            public int version;
+            public Node[] files;
+        }
+        [Serializable] private sealed class Node
+        {
+            public int index;
+            public long size;
+            public bool serialized;
+            public string name;
+            [NonSerialized] public bool open;
+            [NonSerialized] public int page;
+            [NonSerialized] public ObjectPage objects;
+        }
+        [Serializable] private sealed class ObjectPage
+        {
+            public int total, pageSize, version;
+            public string unity, target, typeTree;
+            public AssetObject[] objects;
+        }
+        [Serializable] private sealed class AssetObject
+        {
+            public string id, kind, name;
+            public int classId;
+            public long size;
+            [NonSerialized] public Details details;
+        }
+        [Serializable] private sealed class Details
+        {
+            public string name;
+            public ProgramInfo[] programs;
+            public string[] references, errors;
+        }
+        [Serializable] private sealed class ProgramInfo { public int slot, count; public string format; }
+        [Serializable] private sealed class Selection { public string file, id; }
+        [Serializable] private sealed class SelectionList { public Selection[] shaders; }
+        private sealed class Job { public string source, destination; public bool fallback; public Selection[] shaders; }
+
+        [MenuItem("Tools/ShaderReforge")]
+        private static void Open() => GetWindow<ShaderDecompilerWindow>("ShaderReforge");
+
+        private void OnEnable()
+        {
+            minSize = new Vector2(560, 420);
+            output = NewOutput(Path.GetDirectoryName(Application.dataPath));
+            python = EditorPrefs.GetString(Pref + "Python", EditorPrefs.GetString(PreviousPref + "Python", EditorPrefs.GetString(LegacyPref + "Python", "")));
+            external = EditorPrefs.GetString(Pref + "Backend", EditorPrefs.GetString(PreviousPref + "Backend", EditorPrefs.GetString(LegacyPref + "Backend", "")));
+            legacyExport = EditorPrefs.GetBool(Pref + "LegacyExport", false);
+            EditorApplication.update += Poll;
+        }
+
+        private void OnDisable()
+        {
+            EditorApplication.update -= Poll;
+            Cancel();
+            EditorPrefs.SetString(Pref + "Python", python);
+            EditorPrefs.SetString(Pref + "Backend", external);
+            EditorPrefs.SetBool(Pref + "LegacyExport", legacyExport);
+        }
+
+        private static string NewOutput(string project) =>
+            Path.Combine(project, "ShaderReforgeAnalysis", DateTime.Now.ToString("yyyyMMdd_HHmmss_fff"));
+
+        private static string PathField(string label, string value, bool folder = false)
+        {
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                string edited = EditorGUILayout.TextField(label, value);
+                if (!GUILayout.Button("Browse…", GUILayout.Width(85))) return edited;
+                string chosen = folder ? EditorUtility.OpenFolderPanel(label, "", "") :
+                    EditorUtility.OpenFilePanel(label, "", "");
+                return string.IsNullOrEmpty(chosen) ? edited : chosen;
+            }
+        }
+
+        private void OnGUI()
+        {
+            EditorGUILayout.LabelField("ShaderReforge", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("From bytecode to source.", EditorStyles.miniLabel);
+            using (new EditorGUI.DisabledScope(process != null))
+            {
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    if (GUILayout.Button("Open File…"))
+                        OpenInputs(new[] { EditorUtility.OpenFilePanel("Open Unity file", "", "") });
+                    if (GUILayout.Button("Open Folder…"))
+                        OpenInputs(new[] { EditorUtility.OpenFolderPanel("Scan folder", "", "") });
+                    if (GUILayout.Button("Clear", GUILayout.Width(60))) inputs.Clear();
+                }
+                var drop = GUILayoutUtility.GetRect(0, 35, GUILayout.ExpandWidth(true));
+                GUI.Box(drop, "Drop Unity files or folders here");
+                var evt = Event.current;
+                if (drop.Contains(evt.mousePosition) && (evt.type == EventType.DragUpdated || evt.type == EventType.DragPerform))
+                {
+                    DragAndDrop.visualMode = DragAndDropVisualMode.Copy;
+                    if (evt.type == EventType.DragPerform)
+                    {
+                        DragAndDrop.AcceptDrag();
+                        OpenInputs(DragAndDrop.paths);
+                    }
+                    evt.Use();
+                }
+                inputFilter = EditorGUILayout.TextField("Filter files", inputFilter);
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    search = EditorGUILayout.TextField("Find objects in open files", search);
+                    if (GUILayout.Button("Search", GUILayout.Width(75)))
+                        SearchOpenFiles();
+                }
+            }
+
+            scroll = EditorGUILayout.BeginScrollView(scroll, GUILayout.MinHeight(120), GUILayout.ExpandHeight(true));
+            using (new EditorGUI.DisabledScope(process != null))
+                foreach (var input in inputs.Where(i => Contains(i.path, inputFilter) || Contains(i.format, inputFilter)))
+                    DrawInput(input);
+            EditorGUILayout.EndScrollView();
+
+            var loadable = inputs.Count(i => i.format != "Unrecognized");
+            var selected = inputs.Sum(i => i.selected.Count);
+            using (new EditorGUI.DisabledScope(process != null))
+            {
+                settings = EditorGUILayout.Foldout(settings, "Python and export options", true);
+                if (settings)
+                {
+                    output = PathField("Output directory", output, true);
+                    if (GUILayout.Button("Choose a new project output"))
+                        output = NewOutput(Path.GetDirectoryName(Application.dataPath));
+                    python = PathField("Python 3.10+ (blank = auto)", python);
+                    external = PathField("External DXBC tool (optional)", external);
+                    exportProject = EditorGUILayout.ToggleLeft("Create recovered shaders in Assets", exportProject);
+                    if (exportProject)
+                    {
+                        partial = EditorGUILayout.ToggleLeft("Include partial keyword variants", partial);
+                        legacyExport = EditorGUILayout.ToggleLeft("Use legacy export paths and shader names", legacyExport);
+                    }
+                }
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    using (new EditorGUI.DisabledScope(selected == 0))
+                        if (GUILayout.Button($"Decompile Selected ({selected})")) StartDecompile(false);
+                    using (new EditorGUI.DisabledScope(loadable == 0))
+                        if (GUILayout.Button($"Decompile All ({loadable} files)")) StartDecompile(true);
+                }
+            }
+            if (process != null)
+            {
+                EditorGUI.ProgressBar(EditorGUILayout.GetControlRect(),
+                    Mathf.PingPong((float)EditorApplication.timeSinceStartup * .55f, 1f), activity);
+                if (GUILayout.Button("Cancel")) Cancel();
+                Repaint();
+            }
+            if (!string.IsNullOrEmpty(result)) EditorGUILayout.HelpBox(result, MessageType.Info);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                if (Directory.Exists(runOutput) && GUILayout.Button("Open output folder")) EditorUtility.RevealInFinder(runOutput);
+                if (exports.Count > 0 && GUILayout.Button("Open recovered shaders")) EditorUtility.RevealInFinder(Path.GetDirectoryName(exports[0]));
+            }
+            showLog = EditorGUILayout.Foldout(showLog, "Log", true);
+            if (showLog)
+            {
+                logScroll = EditorGUILayout.BeginScrollView(logScroll, GUILayout.Height(110));
+                EditorGUILayout.TextArea(log, GUILayout.ExpandHeight(true));
+                EditorGUILayout.EndScrollView();
+            }
+        }
+
+        private static bool Contains(string value, string filter) =>
+            string.IsNullOrEmpty(filter) || (value ?? "").IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0;
+
+        private void DrawInput(Input input)
+        {
+            bool open = EditorGUILayout.Foldout(input.open, $"{Path.GetFileName(input.path)}   [{input.format}]", true);
+            if (open && !input.open && input.outline == null) OpenContainer(input);
+            input.open = open;
+            if (!open) return;
+            using (new EditorGUI.IndentLevelScope())
+            {
+                EditorGUILayout.LabelField(input.path, EditorStyles.miniLabel);
+                if (input.outline == null || input.outline.reader != "UnityPy")
+                {
+                    if (input.format != "Unrecognized" && GUILayout.Button("Read with optional UnityPy", GUILayout.Width(185)))
+                    {
+                        input.fallback = true;
+                        input.outline = null;
+                        input.selected.Clear();
+                        OpenContainer(input);
+                    }
+                }
+                else if (GUILayout.Button("Use native reader", GUILayout.Width(185)))
+                {
+                    input.fallback = false;
+                    input.outline = null;
+                    input.selected.Clear();
+                    OpenContainer(input);
+                }
+                var outline = input.outline;
+                if (outline == null) return;
+                EditorGUILayout.LabelField($"{outline.format} v{outline.version}   Unity {outline.unity}   Blocks: {outline.compressionLabel}", EditorStyles.miniLabel);
+                if (!string.IsNullOrEmpty(outline.metadataCompression))
+                    EditorGUILayout.LabelField("Directory compression: " + outline.metadataCompression, EditorStyles.miniLabel);
+                foreach (var node in outline.files)
+                {
+                    if (!node.serialized)
+                    {
+                        EditorGUILayout.LabelField($"{node.name}   Resource stream   {node.size:N0} bytes", EditorStyles.miniLabel);
+                        continue;
+                    }
+                    bool expanded = EditorGUILayout.Foldout(node.open, $"{node.name}   Serialized file", true);
+                    if (expanded && !node.open && node.objects == null) ReadObjects(input, node, 0);
+                    node.open = expanded;
+                    if (expanded) DrawNode(input, node);
+                }
+            }
+        }
+
+        private void DrawNode(Input input, Node node)
+        {
+            using (new EditorGUI.IndentLevelScope())
+            {
+                if (node.objects == null)
+                {
+                    if (GUILayout.Button("Read objects", GUILayout.Width(100))) ReadObjects(input, node, 0);
+                    return;
+                }
+                var page = node.objects;
+                EditorGUILayout.LabelField($"Unity {page.unity}   Serialized v{page.version}   {page.target}   TypeTree: {page.typeTree}", EditorStyles.miniLabel);
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    if (GUILayout.Button("Search this file", GUILayout.Width(115))) ReadObjects(input, node, 0);
+                    using (new EditorGUI.DisabledScope(node.page == 0))
+                        if (GUILayout.Button("Previous", GUILayout.Width(70))) ReadObjects(input, node, node.page - 1);
+                    using (new EditorGUI.DisabledScope((node.page + 1L) * page.pageSize >= page.total))
+                        if (GUILayout.Button("Next", GUILayout.Width(60))) ReadObjects(input, node, node.page + 1);
+                    EditorGUILayout.LabelField($"Page {node.page + 1}   {page.total:N0} matches", EditorStyles.miniLabel);
+                }
+                foreach (var item in page.objects)
+                {
+                    using (new EditorGUILayout.HorizontalScope())
+                    {
+                        if (item.classId == 48)
+                        {
+                            string key = node.name + "\0" + item.id;
+                            bool selected = input.selected.ContainsKey(key);
+                            if (GUILayout.Toggle(selected, GUIContent.none, GUILayout.Width(17)) != selected)
+                            {
+                                if (selected) input.selected.Remove(key);
+                                else input.selected[key] = new Selection { file = node.name, id = item.id };
+                            }
+                        }
+                        EditorGUILayout.LabelField($"{item.kind}   {item.details?.name ?? item.name}   #{item.id}");
+                        if ((item.classId == 21 || item.classId == 48) && GUILayout.Button(item.details == null ? "Details" : "Hide", GUILayout.Width(65)))
+                        {
+                            if (item.details == null) ReadDetails(input, node, item);
+                            else item.details = null;
+                        }
+                    }
+                    if (item.details == null) continue;
+                    using (new EditorGUI.IndentLevelScope())
+                    {
+                        foreach (var program in item.details.programs ?? Array.Empty<ProgramInfo>())
+                            EditorGUILayout.LabelField($"Slot {program.slot}   {program.format} × {program.count}   " +
+                                (program.format == "DXBC" ? "DXBC backend, bindings required" : "Detection only"), EditorStyles.miniLabel);
+                        foreach (var reference in item.details.references ?? Array.Empty<string>())
+                            EditorGUILayout.LabelField(reference, EditorStyles.miniLabel);
+                        foreach (var error in item.details.errors ?? Array.Empty<string>())
+                            EditorGUILayout.LabelField(error, EditorStyles.miniLabel);
+                    }
+                }
+            }
+        }
+
+        private void OpenInputs(string[] paths)
+        {
+            paths = paths.Where(p => !string.IsNullOrEmpty(p)).ToArray();
+            if (paths.Length == 0) return;
+            RunJson<Discovery>("Scanning files…", "discover " + string.Join(" ", paths.Select(Quote)), value =>
+            {
+                foreach (var input in value.inputs)
+                    if (!inputs.Any(old => string.Equals(old.path, input.path, Application.platform == RuntimePlatform.WindowsEditor ?
+                        StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+                    {
+                        input.selected = new Dictionary<string, Selection>();
+                        inputs.Add(input);
+                    }
+                result = $"{inputs.Count} inputs";
+                if (value.errors.Length > 0) result += "\n" + string.Join("\n", value.errors.Take(8));
+            });
+        }
+
+        private string BrowseArgs(string command, Input input) =>
+            command + (input.fallback ? " --reader unitypy" : "") + " -- " + Quote(input.path);
+
+        private void OpenContainer(Input input) =>
+            RunJson<Outline>("Reading container directory…", BrowseArgs("outline", input), value => input.outline = value);
+
+        private void SearchOpenFiles()
+        {
+            var open = new Queue<(Input input, Node node)>(inputs.SelectMany(i => (i.outline?.files ?? Array.Empty<Node>())
+                .Where(n => i.open && n.open && n.serialized).Select(n => (i, n))));
+            if (open.Count == 0) { result = "Expand a serialized file to search its objects."; return; }
+            void Next()
+            {
+                if (open.Count == 0) return;
+                var (input, node) = open.Dequeue();
+                ReadObjects(input, node, 0, Next);
+            }
+            Next();
+        }
+
+        private void ReadObjects(Input input, Node node, int page, Action next = null) =>
+            RunJson<ObjectPage>("Indexing serialized objects…",
+                BrowseArgs($"objects --node {node.index} --page {page} --query=" + Quote(search.Trim()), input),
+                value => { node.page = page; node.objects = value; next?.Invoke(); });
+
+        private void ReadDetails(Input input, Node node, AssetObject item) =>
+            RunJson<Details>("Reading object details…", BrowseArgs($"details --node {node.index} --id {item.id}", input),
+                value => item.details = value);
+
+        private void RunJson<T>(string label, string args, Action<T> read) where T : class
+        {
+            if (process != null) return;
+            result = "";
+            try
+            {
+                StartProcess("asset_browser.py", args, label, true, (exit, json) =>
+                {
+                    if (exit == 0) read(JsonUtility.FromJson<T>(json) ?? throw new InvalidDataException("Empty browser response."));
+                    else result = json.Length == 0 ? $"Browser request failed (exit {exit})." : json.Trim();
+                });
+            }
+            catch (Exception ex) { result = ex.Message; }
+        }
+
+        // Quote arguments using the Windows CRT rules, including trailing slashes.
+        private static string Quote(string arg)
+        {
+            var value = new StringBuilder("\"");
+            int slashes = 0;
+            foreach (char c in arg)
+            {
+                if (c == '\\') { slashes++; continue; }
+                value.Append('\\', c == '"' ? slashes * 2 + 1 : slashes).Append(c);
+                slashes = 0;
+            }
+            return value.Append('\\', slashes * 2).Append('"').ToString();
+        }
+
+        private static string LauncherFlags(string executable) =>
+            string.Equals(Path.GetFileNameWithoutExtension(executable), "py", StringComparison.OrdinalIgnoreCase) ? "-3 " : "";
+
+        private static ProcessStartInfo PythonProcess(string executable, string arguments)
+        {
+            var info = new ProcessStartInfo(executable, LauncherFlags(executable) + arguments)
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+            };
+            info.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+            info.EnvironmentVariables["PYTHONDONTWRITEBYTECODE"] = "1";
+            return info;
+        }
+
+        private string FindPython()
+        {
+            string configured = python.Trim();
+            foreach (string candidate in configured.Length == 0 ? new[] { "py", "python3", "python" } : new[] { configured })
+            {
+                try
+                {
+                    using (var probe = Process.Start(PythonProcess(candidate,
+                        "-B -c " + Quote("import sys; sys.exit(0 if sys.version_info >= (3,10) and sys.version_info.major == 3 else 3)"))))
+                    {
+                        if (!probe.WaitForExit(2000)) { probe.Kill(); continue; }
+                        if (probe.ExitCode == 0) return candidate;
+                    }
+                }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+            throw new InvalidOperationException("Python 3.10 or newer was not found. Set the path to python.exe under Python and export options.");
+        }
+
+        private static bool IsWithin(string path, string folder) =>
+            (path.TrimEnd('\\', '/') + Path.DirectorySeparatorChar).StartsWith(
+                folder.TrimEnd('\\', '/') + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+        private void StartDecompile(bool all)
+        {
+            if (process != null) return;
+            result = ""; log = ""; exports.Clear(); completed = failures = 0;
+            try
+            {
+                var sources = inputs.Where(i => all ? i.format != "Unrecognized" : i.selected.Count > 0).ToArray();
+                if (sources.Length == 0) return;
+                string project = Path.GetDirectoryName(Application.dataPath);
+                string target = Path.GetFullPath(output);
+                if (new[] { Application.dataPath, Path.Combine(project, "Packages"), Path.Combine(project, "Library") }
+                    .Any(folder => IsWithin(target, folder)))
+                    throw new InvalidOperationException("Choose an output outside Assets, Packages, and Library.");
+                if (File.Exists(target) || Directory.Exists(target) && Directory.EnumerateFileSystemEntries(target).Any())
+                    throw new InvalidOperationException("Choose a new or empty output directory.");
+                if (external.Length > 0 && !File.Exists(external))
+                    throw new FileNotFoundException("The external DXBC executable could not be found.");
+                runOutput = target;
+                totalJobs = sources.Length;
+                for (int i = 0; i < sources.Length; i++)
+                {
+                    var input = sources[i];
+                    jobs.Enqueue(new Job { source = input.path, fallback = input.fallback,
+                        destination = sources.Length == 1 ? target : Path.Combine(target, $"input-{i + 1:D4}"),
+                        shaders = all ? null : input.selected.Values.ToArray() });
+                }
+                RunNext();
+            }
+            catch (Exception exception)
+            {
+                Cancel();
+                result = exception.Message;
+            }
+        }
+
+        private void RunNext()
+        {
+            DeleteSelection();
+            if (jobs.Count == 0)
+            {
+                result = $"Processed {completed} inputs   {failures} partial or failed   {exports.Count} project exports";
+                if (exports.Count > 0) AssetDatabase.Refresh();
+                string project = Path.GetDirectoryName(Application.dataPath);
+                if (IsWithin(runOutput, Path.Combine(project, "ShaderReforgeAnalysis")))
+                    output = NewOutput(project);
+                return;
+            }
+            var job = jobs.Dequeue();
+            var args = new StringBuilder(Quote(job.source)).Append(" -o ").Append(Quote(job.destination));
+            if (job.shaders != null)
+            {
+                selectionFile = Path.GetTempFileName();
+                File.WriteAllText(selectionFile, JsonUtility.ToJson(new SelectionList { shaders = job.shaders }));
+                args.Append(" --selection-file ").Append(Quote(selectionFile));
+            }
+            if (exportProject) args.Append(" --export-project ").Append(Quote(Path.GetDirectoryName(Application.dataPath)));
+            if (exportProject && partial) args.Append(" --observed-sparse");
+            if (exportProject && legacyExport) args.Append(" --legacy-export");
+            if (job.shaders == null) args.Append(" --include-known --include-postprocessing");
+            if (job.fallback) args.Append(" --reader unitypy");
+            if (external.Length > 0) args.Append(" --decompiler ").Append(Quote(Path.GetFullPath(external)));
+            StartProcess("shaderreforge.py", args.ToString(), $"Decompiling input {completed + 1}/{totalJobs}", false,
+                (exit, _) => { completed++; if (exit != 0) failures++; RunNext(); });
+        }
+
+        private void StartProcess(string script, string args, string label, bool json, Action<int, string> callback)
+        {
+            string project = Path.GetDirectoryName(Application.dataPath);
+            string editor = AssetDatabase.GetAssetPath(MonoScript.FromScriptableObject(this));
+            string core = Path.GetFullPath(Path.Combine(project, Path.GetDirectoryName(editor), "../Core"));
+            string entry = Path.Combine(core, script);
+            if (!File.Exists(entry)) throw new FileNotFoundException("The Python core is missing. Reimport the package.");
+            if (pythonSetting != python || string.IsNullOrEmpty(resolvedPython))
+            {
+                resolvedPython = FindPython();
+                pythonSetting = python;
+            }
+            var info = PythonProcess(resolvedPython, "-B -u -X utf8 " + Quote(entry) + " " + args);
+            info.WorkingDirectory = core;
+            response.Clear();
+            jsonResponse = json;
+            var queue = new ConcurrentQueue<(string, bool)>();
+            pending = queue;
+            activity = label;
+            finished = callback;
+            var child = new Process { StartInfo = info };
+            child.OutputDataReceived += (_, e) => { if (e.Data != null) queue.Enqueue((e.Data, false)); };
+            child.ErrorDataReceived += (_, e) => { if (e.Data != null) queue.Enqueue((e.Data, true)); };
+            try
+            {
+                child.Start();
+                process = child;
+                child.BeginOutputReadLine();
+                child.BeginErrorReadLine();
+            }
+            catch
+            {
+                if (process != null) Cancel(); else child.Dispose();
+                throw;
+            }
+        }
+
+        private void Poll()
+        {
+            if (process == null) return;
+            Drain();
+            if (!process.HasExited) return;
+            process.WaitForExit();
+            Drain();
+            int exit = process.ExitCode;
+            process.Dispose();
+            process = null;
+            var callback = finished;
+            finished = null;
+            try { callback(exit, response.ToString()); }
+            catch (Exception exception)
+            {
+                Cancel();
+                result = exception.Message;
+            }
+            Repaint();
+        }
+
+        private void Drain()
+        {
+            const string exportPrefix = "PROJECT EXPORT ";
+            while (pending.TryDequeue(out var item))
+            {
+                if (jsonResponse)
+                    response.AppendLine(item.line);
+                else
+                {
+                    log += item.line + "\n";
+                    if (item.line.StartsWith(exportPrefix, StringComparison.Ordinal))
+                        exports.Add(item.line.Substring(exportPrefix.Length).Trim());
+                }
+            }
+            if (log.Length > 30000) log = "[Earlier output omitted]\n" + log.Substring(log.Length - 30000);
+        }
+
+        private void DeleteSelection()
+        {
+            if (selectionFile == null) return;
+            try { File.Delete(selectionFile); }
+            catch (IOException ex) { log += ex.Message + "\n"; }
+            selectionFile = null;
+        }
+
+        private void Cancel()
+        {
+            jobs.Clear();
+            finished = null;
+            if (process != null)
+            {
+                try
+                {
+                    if (!process.HasExited)
+                    {
+                        string tool = Path.Combine(Environment.SystemDirectory, "taskkill.exe");
+                        if (Application.platform == RuntimePlatform.WindowsEditor && File.Exists(tool))
+                            using (var kill = Process.Start(new ProcessStartInfo(tool, $"/PID {process.Id} /T /F")
+                                { UseShellExecute = false, CreateNoWindow = true }))
+                                kill.WaitForExit(1000);
+                        if (!process.HasExited) process.Kill();
+                        process.WaitForExit(1000);
+                    }
+                    result = jsonResponse ? "Opening cancelled." : "Decompilation cancelled. Incomplete output may remain.";
+                }
+                catch (Exception exception) { log += exception.Message + "\n"; }
+                finally { process.Dispose(); process = null; }
+            }
+            DeleteSelection();
+            Repaint();
+        }
+    }
+}

@@ -1,0 +1,974 @@
+"""Conservative desktop ShaderLab assembly with exact keyword domains and cached DXBC relift. No Unity runtime dependency."""
+import collections, json, re, hashlib, shutil, uuid
+from contextlib import contextmanager
+from pathlib import Path
+from reconstruct import quote, prop, tags, state, repair_variant_keywords, skeleton
+from variant_export import plan, directives, condition, inspect_domain, fog_snapshot, expanded_domain
+from switch_lowering import lower_terminal_switches
+from dependency_graph import DependencyGraph, LEGACY_ALIASES, recovered_names
+from functools import lru_cache
+from dxbc import analyze, full_precision_signature
+from lift2 import lift, operand, swizzle
+from lift import Unsupported
+from compiler_compatibility import EXPLICIT_GS_INIT_SHA256, QUALIFIED_FP64_SHA256
+from sampler_calibration import SOURCE_VERSION, installed_calibration
+from export_store import ExportConflict, check_shader_names, plain_path, publish_lock, published_shaders, shader_declarations
+
+class Blocked(ValueError): pass
+
+def need(ok,msg):
+    if not ok: raise Blocked(msg)
+
+@contextmanager
+def staging_directory(parent, prefix):
+    # Inherit the destination ACL. A Python private temp directory can keep its
+    # private ACL after an NTFS rename, blocking a separately launched Unity.
+    parent=Path(parent).resolve()
+    stage=parent/(prefix+uuid.uuid4().hex)
+    stage.mkdir()
+    try:
+        yield stage
+    finally:
+        if stage.resolve().parent==parent:
+            shutil.rmtree(stage)
+
+def identifier(s):
+    need(isinstance(s,str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',s), 'invalid resource name: '+str(s))
+    return s
+
+# UnityCG declares these in the built-in pipeline. Explicit allowlist; do not
+# invent variables with a unity_ name or silently bind an unknown matrix.
+BUILTIN={'unity_ObjectToWorld':'float4x4','unity_WorldToObject':'float4x4','UNITY_MATRIX_VP':'float4x4',
+         'UNITY_MATRIX_V':'float4x4','UNITY_MATRIX_P':'float4x4','unity_CameraProjection':'float4x4',
+         '_WorldSpaceCameraPos':'float3','_Time':'float4','_SinTime':'float4','_CosTime':'float4',
+         'unity_DeltaTime':'float4','_ScreenParams':'float4','_ProjectionParams':'float4','_ZBufferParams':'float4',
+         'unity_OrthoParams':'float4','unity_WorldTransformParams':'float4',
+         **{n:'float4' for n in ('unity_SHAr','unity_SHAg','unity_SHAb','unity_SHBr','unity_SHBg','unity_SHBb','unity_SHC','unity_LightmapST','unity_DynamicLightmapST','unity_FogColor','unity_FogParams','unity_SpecCube0_HDR','unity_SpecCube1_HDR','unity_SpecCube0_BoxMin','unity_SpecCube0_BoxMax','unity_SpecCube0_ProbePosition','unity_SpecCube1_BoxMin','unity_SpecCube1_BoxMax','unity_SpecCube1_ProbePosition','unity_OcclusionMaskSelector','unity_4LightPosX0','unity_4LightPosY0','unity_4LightPosZ0','unity_4LightAtten0','unity_LightShadowBias','_WorldSpaceLightPos0')},
+         'unity_CameraToWorld':'float4x4','unity_WorldToCamera':'float4x4',
+         'unity_CameraInvProjection':'float4x4','unity_IndirectSpecColor':'float4', 'unity_StereoEyeIndex':'int'}
+# Exact array declarations from Unity built-in shader variables (D3D11).
+BUILTIN.update({'unity_LightColor':'float4[8]', 'unity_LightPosition':'float4[8]',
+                'unity_LightAtten':'float4[8]', 'unity_SpotDirection':'float4[8]',
+                'unity_CameraWorldClipPlanes':'float4[6]', 'unity_WorldToShadow':'float4x4[4]'})
+# UnityCG brings these point-shadow fields in through UnityShaderVariables.
+# Qualify only the observed original UnityLighting layout before binding them.
+POINT_SHADOW_OFFSETS={'_LightPositionRange':16,'_LightProjectionParams':32}
+BUILTIN.update({name:'float4' for name in POINT_SHADOW_OFFSETS})
+# Built-in pipeline texture/sampler names, declared by UnityCG.cginc.
+BUILTIN.update({'unity_SpecCube0':'TextureCube<float4>', 'unity_SpecCube1':'TextureCube<float4>',
+                'samplerunity_SpecCube0':'SamplerState',
+                'unity_Lightmap':'Texture2D<float4>', 'unity_LightmapInd':'Texture2D<float4>',
+                'samplerunity_Lightmap':'SamplerState', 'unity_ShadowMask':'Texture2D<float4>',
+                'samplerunity_ShadowMask':'SamplerState', 'unity_DynamicLightmap':'Texture2D<float4>',
+                'unity_DynamicDirectionality':'Texture2D<float4>', 'unity_DynamicNormal':'Texture2D<float4>',
+                'samplerunity_DynamicLightmap':'SamplerState',
+                'unity_MatrixInvV':'float4x4', 'glstate_lightmodel_ambient':'float4',
+                'unity_ShadowFadeCenterAndType':'float4', 'unity_LightShadowData':'float4', '_LightShadowData':'float4',
+                'unity_ShadowSplitSpheres':'float4[4]', 'unity_ShadowSplitSqRadii':'float4',
+                '_LightSplitsNear':'float4','_LightSplitsFar':'float4','unity_ProbesOcclusion':'float4',
+                'unity_ProbeVolumeWorldToObject':'float4x4','unity_ProbeVolumeParams':'float4',
+                'unity_ProbeVolumeSizeInv':'float3','unity_ProbeVolumeMin':'float3',
+                'unity_ProbeVolumeSH':'Texture3D<float4>','samplerunity_ProbeVolumeSH':'SamplerState'})
+EXPLICIT_BUILTIN={'unity_WorldToLight':'float4x4','unity_Projector':'float4x4','unity_ProjectorClip':'float4x4',
+                  'unity_NHxRoughness':'Texture2D<float4>','samplerunity_NHxRoughness':'SamplerState'}
+BUILTIN.update(EXPLICIT_BUILTIN)
+BUILTIN['unity_LODFade']='float4'
+PROBE_LAYOUT={'unity_ProbeVolumeParams':(0,'float4'),
+              'unity_ProbeVolumeWorldToObject':(16,'float4x4'),
+              'unity_ProbeVolumeSizeInv':(80,'float3'), 'unity_ProbeVolumeMin':(96,'float3')}
+PROBE_DECLS=set(PROBE_LAYOUT)|{'unity_ProbeVolumeSH','samplerunity_ProbeVolumeSH'}
+# Older compiled variants may contain LPPV even though the target Unity tier
+# has not enabled the conditional declarations in UnityShaderVariables.cginc.
+# Re-declare the exact original buffer only when the include does not do so.
+# Engine population in that tier still needs runtime validation.
+PROBE_INCLUDE=['#if !UNITY_LIGHT_PROBE_PROXY_VOLUME',
+               'Texture3D<float4> unity_ProbeVolumeSH;',
+               'SamplerState samplerunity_ProbeVolumeSH;',
+               'cbuffer UnityProbeVolume {',
+               ' float4 unity_ProbeVolumeParams : packoffset(c0);',
+               ' float4x4 unity_ProbeVolumeWorldToObject : packoffset(c1);',
+               ' float3 unity_ProbeVolumeSizeInv : packoffset(c5);',
+               ' float3 unity_ProbeVolumeMin : packoffset(c6);', '};','#endif']
+
+def declaration(name,typ):
+    m=re.fullmatch(r'(\w+)\[(\d+)\]',typ)
+    return (m[1]+' '+name+'['+m[2]+']' if m else typ+' '+name)+';'
+
+ALIASES={'unity_MatrixVP':'UNITY_MATRIX_VP','unity_MatrixV':'UNITY_MATRIX_V','glstate_matrix_projection':'UNITY_MATRIX_P'}
+
+def grouped_declarations(decls,layouts,used_builtins=()):
+    groups={};lines=[]
+    if PROBE_DECLS.intersection(used_builtins):lines.extend(PROBE_INCLUDE)
+    if 'unity_StereoEyeIndex' in used_builtins:
+        lines.extend(['#if defined(USING_STEREO_MATRICES)', '#error FACS only qualifies legacy per-frame stereo eye index', '#endif'])
+    if 'FACSInstancingPerDraw0Uniform' in used_builtins:
+        lines.extend(['#if !defined(UNITY_ASSUME_UNIFORM_SCALING) || UNITY_WORLDTOOBJECTARRAY_CB != 1 || defined(UNITY_USE_LODFADE_ARRAY) || defined(UNITY_USE_RENDERINGLAYER_ARRAY)', '#error FACS uniform PerDraw0 layout not available', '#endif'])
+    if 'FACSInstancingPerDraw2' in used_builtins:
+        lines.extend(['#if !defined(UNITY_USE_LIGHTMAPST_ARRAY) || defined(UNITY_USE_DYNAMICLIGHTMAPST_ARRAY) || defined(UNITY_USE_SHCOEFFS_ARRAYS) || defined(UNITY_USE_PROBESOCCLUSION_ARRAY)', '#error FACS PerDraw2 lightmap-only layout not available', '#endif'])
+    if 'FACSInstancingPerDraw2SH' in used_builtins:
+        lines.extend(['#if !defined(UNITY_USE_SHCOEFFS_ARRAYS) || defined(UNITY_USE_LIGHTMAPST_ARRAY) || defined(UNITY_USE_DYNAMICLIGHTMAPST_ARRAY) || defined(UNITY_USE_PROBESOCCLUSION_ARRAY)', '#error FACS PerDraw2 SH-only layout not available', '#endif'])
+    for n in sorted(set(used_builtins)&EXPLICIT_BUILTIN.keys()):lines.append(declaration(n,EXPLICIT_BUILTIN[n]))
+    if 'unity_DitherMask' in used_builtins:lines.append('Texture2D<float4> unity_DitherMask;')
+    if 'samplerunity_DitherMask' in used_builtins:lines.append('SamplerState samplerunity_DitherMask;')
+    strides=sorted({int(m[1]) for typ in decls.values() if (m:=re.fullmatch(r'StructuredBuffer<facs_struct(\d+)>',typ))})
+    for stride in strides:
+        need(4<=stride<=2048 and stride%4==0,'invalid structured buffer stride')
+        need('facs_struct'+str(stride) not in decls,'generated structured type name collision')
+        lines.append('struct facs_struct'+str(stride)+' { '+' '.join(f'uint w{j};' for j in range(stride//4))+' };')
+    for n,typ in sorted(decls.items()):
+        cb,off=layouts.get(n,(None,0))
+        if cb is None:lines.append(declaration(n,typ));continue
+        groups.setdefault(cb,[]).append((off,n,typ))
+    for cb,items in sorted(groups.items()):
+        need(cb not in decls and cb not in BUILTIN,'buffer name conflicts with variable '+cb)
+        lines.append('cbuffer '+cb+' {');end=0
+        for off,n,typ in sorted(items):
+            m=re.fullmatch(r'(?:float|int)([1-4])?(?:\[(\d+)\])?',typ)
+            need(typ=='float4x4' or m is not None,'unsupported grouped constant type '+typ)
+            size=64 if typ=='float4x4' else 16*int(m[2]) if m[2] else 4*int(m[1] or 1)
+            need(off>=end and off+size<=65536,'conflicting/oversized merged buffer '+cb);end=off+size
+            lines.append('    '+declaration(n,typ)[:-1]+f' : packoffset(c{off//16}'+('.'+'xyzw'[(off%16)//4] if off%16 else '')+');')
+        lines.append('};')
+    return lines
+
+# Only the explicitly observed D3D11 two-matrix PerDraw0 layout is accepted.
+# Use Unity's existing instancing declarations, not a second fake constant buffer.
+INSTANCING_KEY='INSTANCING_ON'
+INSTANCING_FIELDS=('unity_ObjectToWorldArray','unity_WorldToObjectArray')
+INSTANCING_REMAP={'unity_ObjectToWorld','unity_WorldToObject','unity_SHAr','unity_SHAg','unity_SHAb','unity_SHBr','unity_SHBg','unity_SHBb','unity_SHC','unity_LightmapST','unity_DynamicLightmapST','unity_ProbesOcclusion','unity_LODFade','unity_RenderingLayer'}
+
+def referenced_instancing_remaps(used_builtins, code):
+    # Metadata alone is not evidence that the generated HLSL reads a global.
+    # Exact identifier boundaries also avoid confusing unity_SHAr with its
+    # explicitly indexed unity_SHArArray member.
+    return {n for n in used_builtins&INSTANCING_REMAP if any(re.search(r'\b'+re.escape(n)+r'\b',src) for src in code)}
+
+# These raw, non-instanced globals are still declared by UnityShaderVariables.
+# UnityInstancing may redefine their names after the include; the original
+# DXBC distinguishes the global and per-instance buffer explicitly.
+RAW_INSTANCING_LAYOUT={**{n:('UnityLighting',768,624+16*i) for i,n in enumerate(('unity_SHAr','unity_SHAg','unity_SHAb','unity_SHBr','unity_SHBg','unity_SHBb','unity_SHC'))},
+                       'unity_LightmapST':('UnityLightmaps',32,0)}
+
+def raw_instancing_remaps(variant, remapped):
+    accepted=set()
+    for n in remapped:
+        if n not in RAW_INSTANCING_LAYOUT:continue
+        cbname,size,off=RAW_INSTANCING_LAYOUT[n]
+        bindings=variant['bindings'];matches=[(cb,p) for cb in bindings.get('m_ConstantBuffers',[]) for p in cb.get('m_VectorParams',[]) if p.get('resolved_name')==n]
+        if len(matches)!=1:continue
+        cb,p=matches[0]
+        if (cb.get('resolved_name'),cb.get('m_Size'),p.get('m_Index'),p.get('m_Type'),p.get('m_Dim'),p.get('m_ArraySize'))==(cbname,size,off,0,4,0) and sum(b.get('resolved_name')==cbname for b in bindings.get('m_ConstantBufferBindings',[]))==1:
+            accepted.add(n)
+    return accepted
+
+def instancing_layout(cb):
+    structs=cb.get('m_StructParams',[])
+    need(cb['resolved_name']=='UnityInstancing_PerDraw0' and not cb.get('m_VectorParams') and not cb.get('m_MatrixParams') and len(structs)==1,'structured constant buffer')
+    st=structs[0];members=st.get('m_MatrixMembers',[])
+    need(st.get('resolved_name')=='unity_Builtins0Array' and st.get('m_Index')==0 and st.get('m_StructSize')==128 and st.get('m_ArraySize')==2 and cb.get('m_Size')==256 and not st.get('m_VectorMembers') and len(members)==2,'unsupported Unity PerDraw0 layout')
+    expected={n:i*64 for i,n in enumerate(INSTANCING_FIELDS)}
+    need({m.get('resolved_name'):m.get('m_Index') for m in members}==expected and all(m.get('m_Type')==0 and m.get('m_RowCount')==4 and m.get('m_ArraySize')==0 for m in members),'unsupported Unity PerDraw0 members')
+
+def uniform_instancing_layout(cb):
+    structs=cb.get('m_StructParams',[])
+    need(cb.get('resolved_name')=='UnityInstancing_PerDraw0' and cb.get('m_Size')==128 and not cb.get('m_VectorParams') and not cb.get('m_MatrixParams') and len(structs)==1,'unsupported uniform PerDraw0 layout')
+    st=structs[0];members=st.get('m_MatrixMembers',[])
+    need(st.get('resolved_name')=='unity_Builtins0Array' and st.get('m_Index')==0 and st.get('m_StructSize')==64 and st.get('m_ArraySize')==2 and not st.get('m_VectorMembers') and len(members)==1,'unsupported uniform PerDraw0 structure')
+    m=members[0];need((m.get('resolved_name'),m.get('m_Index'),m.get('m_Type'),m.get('m_RowCount'),m.get('m_ArraySize'))==('unity_ObjectToWorldArray',0,0,4,0),'unsupported uniform PerDraw0 member')
+
+def lightmap_instancing_layout(cb, keywords):
+    # Exact observed one-vector PerDraw2 layout. Conditional Unity fields
+    # are checked again by the generated preprocessor guard.
+    need('LIGHTMAP_ON' in keywords and 'DYNAMICLIGHTMAP_ON' not in keywords, 'unsupported PerDraw2 keyword layout')
+    st=cb.get('m_StructParams',[])
+    need(cb.get('resolved_name')=='UnityInstancing_PerDraw2' and cb.get('m_Size')==32 and not cb.get('m_VectorParams') and not cb.get('m_MatrixParams') and len(st)==1,'unsupported Unity PerDraw2 layout')
+    st=st[0];members=st.get('m_VectorMembers',[])
+    need(st.get('resolved_name')=='unity_Builtins2Array' and st.get('m_Index')==0 and st.get('m_StructSize')==16 and st.get('m_ArraySize')==2 and not st.get('m_MatrixMembers') and len(members)==1,'unsupported Unity PerDraw2 structure')
+    m=members[0]
+    need(m.get('resolved_name')=='unity_LightmapSTArray' and m.get('m_Index')==0 and m.get('m_Type')==0 and m.get('m_Dim')==4 and m.get('m_ArraySize')==0,'unsupported Unity PerDraw2 member')
+
+SH_INSTANCING_FIELDS=tuple('unity_SH'+n+'Array' for n in ('Ar','Ag','Ab','Br','Bg','Bb','C'))
+
+def sh_instancing_layout(cb, keywords):
+    # Seven full-width float4 coefficients per instance in the qualified SH layout.
+    need('LIGHTPROBE_SH' in keywords and not set(keywords)&{'LIGHTMAP_ON','DYNAMICLIGHTMAP_ON'}, 'unsupported PerDraw2 SH keyword layout')
+    structs=cb.get('m_StructParams',[])
+    need(cb.get('resolved_name')=='UnityInstancing_PerDraw2' and cb.get('m_Size')==224 and not cb.get('m_VectorParams') and not cb.get('m_MatrixParams') and len(structs)==1,'unsupported Unity PerDraw2 SH layout')
+    st=structs[0];members=st.get('m_VectorMembers',[])
+    need(st.get('resolved_name')=='unity_Builtins2Array' and st.get('m_Index')==0 and st.get('m_StructSize')==112 and st.get('m_ArraySize')==2 and not st.get('m_MatrixMembers') and len(members)==7,'unsupported Unity PerDraw2 SH structure')
+    need({m.get('resolved_name'):m.get('m_Index') for m in members}=={n:i*16 for i,n in enumerate(SH_INSTANCING_FIELDS)} and all(m.get('m_Type')==0 and m.get('m_Dim')==4 and m.get('m_ArraySize')==0 for m in members),'unsupported Unity PerDraw2 SH members')
+
+def instancing_register(index):
+    name=INSTANCING_FIELDS[(index%8)//4]
+    return f'asuint(transpose(unity_Builtins0Array[{index//8}u].{name})[{index%4}])'
+
+def verify_bool_reads(ir, bindings):
+    """Normalize a serialized HLSL bool to 0/1 only if all DXBC reads are
+    boolean tests. Reject numeric/bitwise uses and relative CB indexing."""
+    lanes={}
+    for cb in bindings.get('m_ConstantBuffers',[]):
+        members=[p for p in cb.get('m_VectorParams',[]) if p.get('m_Type')==2]
+        if not members:continue
+        need(cb['resolved_name']=='$Globals','unsupported bool buffer')
+        indices=[b['m_Index'] for b in bindings.get('m_ConstantBufferBindings',[]) if b['resolved_name']==cb['resolved_name']]
+        need(len(indices)==1,'unresolved bool buffer')
+        for p in members:
+            off=p['m_Index'];need(p['m_Dim']==1 and p['m_ArraySize']==0 and 0<=off<cb['m_Size'] and off%4==0,'unsupported bool layout')
+            lanes.setdefault((indices[0],off//16),set()).add('xyzw'[(off%16)//4])
+    if not lanes:return False
+    def touches(o):
+        idx=o['indices']
+        for i in idx:
+            if isinstance(i,tuple):need(not touches(i[1]),'bool used as relative address')
+        if o['type']!=8:return False
+        need(len(idx)==2 and isinstance(idx[0],int),'unsupported bool buffer access')
+        if not isinstance(idx[1],int):
+            need(not any(b==idx[0] for b,_ in lanes),'relative bool buffer access')
+            return False
+        return (idx[0],idx[1]) in lanes and bool(lanes[idx[0],idx[1]]&set(swizzle(o)))
+    for ins in ir['instructions']:
+        name=ins['name']
+        if name.startswith('dcl_') or name in ('customdata','op_143','op_161','op_162','op_206'):continue
+        w=[int(x,16) for x in ins['tokens']];token=w[0];pos=1
+        while token>>31:
+            need(pos<len(w),'truncated opcode extension');token=w[pos];pos+=1
+        ops=[]
+        while pos<len(w):
+            o,pos=operand(w,pos);ops.append(o)
+        for j,o in enumerate(ops):
+            if not touches(o):continue
+            other=ops[2 if j==1 else 1] if name in ('ieq','ine') and len(ops)==3 and j in (1,2) else None
+            zero_test=other is not None and other['type']==4 and not other['modifier'] and other['imm'] and all(x==0 for x in other['imm'])
+            need(not o['modifier'] and ((name in ('if','breakc','continuec','retc','discard') and j==0) or (name=='movc' and j==1) or zero_test),'nonboolean use of bool constant')
+    return True
+
+def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_verified=False,allow_uniform=False,allow_procedural=False,inline_samplers=None,allow_dither=False):
+    src=lower_terminal_switches(src)
+    bindings=variant['bindings']; buffers={}; names={}; array_ranges={}; bound_arrays={}; helpers={}; instancing_buffers=set(); bound_instancing=set(); uniform_buffers=set();bound_uniform=set(); lightmap_buffers=set(); bound_lightmap=set(); sh_buffers=set(); bound_sh=set()
+    instancing=INSTANCING_KEY in variant.get('keywords_from_pass',[]) and not any(k in variant.get('keywords_from_pass',[]) for k in ('PROCEDURAL_INSTANCING_ON','DOTS_INSTANCING_ON','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON','UNITY_SINGLE_PASS_STEREO'))
+    procedural=allow_procedural and 'PROCEDURAL_INSTANCING_ON' in variant.get('keywords_from_pass',[]) and not any(k in variant.get('keywords_from_pass',[]) for k in ('INSTANCING_ON','DOTS_INSTANCING_ON','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON','UNITY_SINGLE_PASS_STEREO'))
+    def declare(name,typ,cb=None,off=0):
+        identifier(name)
+        if allow_dither and name in ('unity_DitherMask','samplerunity_DitherMask'):
+            need('LOD_FADE_CROSSFADE' in variant.get('keywords_from_pass',[]) and typ=={'unity_DitherMask':'Texture2D<float4>','samplerunity_DitherMask':'SamplerState'}[name] and used_builtins is not None,'unsupported dither resource layout')
+            used_builtins.add(name);return
+        if name in BUILTIN:
+            need(BUILTIN[name]==typ,'built-in type mismatch '+name)
+            if used_builtins is not None:used_builtins.add(name)
+            return
+        particle={'unity_ParticleInstanceData':'StructuredBuffer<facs_struct56>','unity_ParticleUVShiftData':'float4','unity_ParticleUseMeshColors':'float'}
+        need(not name.startswith(('unity_','UNITY_','glstate_')) or (procedural and particle.get(name)==typ),'unsupported Unity global '+name)
+        need(name not in decls or decls[name]==typ,'conflicting declarations '+name)
+        decls[name]=typ
+        if layouts is not None:
+            layout=(cb,off if cb else 0)
+            need(name not in layouts or layouts[name]==layout,'conflicting buffer layout '+name)
+            layouts[name]=layout
+    for cb in bindings.get('m_ConstantBuffers',[]):
+        name=cb['resolved_name'];need(name not in buffers,'duplicate constant buffer')
+        slots={};buffers[name]=slots; arrays=[];array_ranges[name]=arrays
+        if cb.get('m_StructParams'):
+            need(instancing,'structured constant buffer')
+            if name=='UnityInstancing_PerDraw2':
+                if 'LIGHTPROBE_SH' in variant.get('keywords_from_pass',[]) and 'LIGHTMAP_ON' not in variant.get('keywords_from_pass',[]):
+                    sh_instancing_layout(cb,variant.get('keywords_from_pass',[]));sh_buffers.add(name)
+                    if used_builtins is not None:used_builtins.add('FACSInstancingPerDraw2SH')
+                    continue
+                lightmap_instancing_layout(cb, variant.get('keywords_from_pass',[]));lightmap_buffers.add(name)
+                if used_builtins is not None:used_builtins.add('FACSInstancingPerDraw2')
+                continue
+            if allow_uniform and name=='UnityInstancing_PerDraw0' and cb.get('m_Size')==128:
+                uniform_instancing_layout(cb);uniform_buffers.add(name)
+                if used_builtins is not None:used_builtins.add('FACSInstancingPerDraw0Uniform')
+                continue
+            instancing_layout(cb);instancing_buffers.add(name)
+            if used_builtins is not None:used_builtins.add('FACSInstancingPerDraw0')
+            continue
+        if name=='UnityDrawCallInfo' and (instancing or procedural):
+            vectors=cb.get('m_VectorParams',[])
+            need(cb.get('m_Size')==16 and not cb.get('m_MatrixParams') and vectors and len(vectors)<=2,'unsupported UnityDrawCallInfo layout')
+            for v in vectors:
+                n=v.get('resolved_name');off=v.get('m_Index')
+                need(n in ('unity_BaseInstanceID','unity_InstanceCount') and off=={'unity_BaseInstanceID':0,'unity_InstanceCount':4}[n] and v.get('m_ArraySize')==0 and v.get('m_Type')==1 and v.get('m_Dim')==1,'unsupported UnityDrawCallInfo member')
+                slot=slots.setdefault(0,[None]*4);need(slot[off//4] is None,'duplicate UnityDrawCallInfo member');slot[off//4]=n
+                if used_builtins is not None:used_builtins.add(n)
+            continue
+        # Preserve large named user buffers rather than flattening them into
+        # $Globals. Do not assign new register numbers: Unity links by name.
+        group=None
+        if name=='UnityProbeVolume':
+            need(cb.get('m_Size')==112,'unsupported UnityProbeVolume size')
+            seen={p['resolved_name']:p['m_Index'] for p in cb.get('m_MatrixParams',[])+cb.get('m_VectorParams',[])}
+            need(all(n in PROBE_LAYOUT and PROBE_LAYOUT[n][0]==off for n,off in seen.items()),'unsupported UnityProbeVolume layout')
+        if layouts is not None and cb.get('m_Size',0)>=32768 and name!='$Globals' and not name.startswith(('Unity','unity_','glstate_','UNITY_')):
+            group=identifier(name);need(cb['m_Size']<=65536,'oversized source constant buffer')
+            need(all(p['resolved_name'] not in BUILTIN for p in cb.get('m_VectorParams',[])+cb.get('m_MatrixParams',[])),'mixed built-in named buffer')
+        for p in cb.get('m_MatrixParams',[]):
+            n=ALIASES.get(p['resolved_name'],p['resolved_name']);off=p['m_Index']
+            if n=='unity_WorldToShadow' and p['m_ArraySize']:
+                need((name,cb.get('m_Size'),off,p['m_Type'],p['m_RowCount'],p['m_ArraySize'])==('UnityShadows',416,128,0,4,4),'unsupported UnityShadows matrix array layout')
+                declare(n,'float4x4[4]');arrays.append((off//16,16,n,0))
+                for i in range(16):
+                    k=off//16+i;need(k not in slots,'overlapping matrix array');slots[k]=[f'transpose({n}[{i//4}])[{i%4}].{c}' for c in 'xyzw']
+                continue
+            need(p['m_Type']==0 and p['m_RowCount']==4 and not p['m_ArraySize'] and off%16==0,'unsupported matrix '+str(n));declare(n,'float4x4',group,off);need(group is None or off+64<=cb['m_Size'],'matrix outside source constant buffer')
+            for i in range(4):
+                k=off//16+i;need(k not in slots,'overlapping matrix');slots[k]=[f'transpose({n})[{i}].{c}' for c in 'xyzw']
+        for p in cb.get('m_VectorParams',[]):
+            n=identifier(p['resolved_name']);off=p['m_Index'];dim=p['m_Dim'];typ={0:'float',1:'int',2:'bool'}.get(p['m_Type']);count=p['m_ArraySize'];need((typ in ('float','int') or (typ=='bool' and bool_verified and name=='$Globals' and dim==1 and count==0)) and 1<=dim<=4 and off>=0 and off%4==0 and off%16+dim*4<=16 and 0<=count<=4096,'unsupported vector '+n)
+            if n in POINT_SHADOW_OFFSETS:
+                need((name,cb.get('m_Size'),off,typ,dim,count)==('UnityLighting',768,POINT_SHADOW_OFFSETS[n],'float',4,0),'unsupported point-shadow UnityLighting layout')
+            if n=='unity_LODFade':
+                need((name,cb.get('m_Size'),off,typ,dim,count)==('UnityPerDraw',176,128,'float',4,0),'unsupported Unity LOD fade layout')
+            if n=='unity_StereoEyeIndex':
+                need(name=='UnityPerFrame' and cb.get('m_Size')==368 and off==336 and typ=='int' and dim==1 and count==0 and not instancing and not any(k in variant.get('keywords_from_pass',[]) for k in ('UNITY_SINGLE_PASS_STEREO','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON','PROCEDURAL_INSTANCING_ON','DOTS_INSTANCING_ON')), 'unsupported stereo eye index layout')
+            if n in ('unity_ParticleUVShiftData','unity_ParticleUseMeshColors'):
+                need(procedural and name=='$Globals' and cb.get('m_Size')==96 and (off,typ,dim,count)==({'unity_ParticleUVShiftData':32,'unity_ParticleUseMeshColors':48}[n],'float',4 if n=='unity_ParticleUVShiftData' else 1,0),'unsupported particle globals layout')
+            t=typ+(str(dim) if dim>1 else '')
+            if count:
+                need(off%16==0,'unaligned vector array '+n)
+                declare(n,t+f'[{count}]',group,off);need(group is None or off+16*count<=cb['m_Size'],'array outside source constant buffer');arrays.append((off//16,count,n,dim))
+            else:declare(n,t,group,off);need(group is None or off+dim*4<=cb['m_Size'],'vector outside source constant buffer')
+            for j in range(count or 1):
+                slot=slots.setdefault(off//16+j,[None]*4)
+                for i in range(dim):
+                    k=(off%16)//4+i;need(slot[k] is None,'overlapping vector');slot[k]=('('+n+' ? 1u : 0u)' if typ=='bool' else n+(f'[{j}]' if count else '')+('.'+'xyzw'[i] if dim>1 else ''))
+    for b in bindings.get('m_ConstantBufferBindings',[]):
+        i=b['m_Index'];n=b['resolved_name'];need(n in buffers and i not in names,'unresolved/duplicate constant buffer '+str(n));names[i]=buffers[n];bound_arrays[i]=array_ranges[n]
+        if n in instancing_buffers:bound_instancing.add(i)
+        if n in uniform_buffers:bound_uniform.add(i)
+        if n in lightmap_buffers:bound_lightmap.add(i)
+        if n in sh_buffers:bound_sh.add(i)
+    def reg(m):
+        i,j=map(int,m.groups())
+        if i in bound_sh:
+            need(0<=j<14,'Unity PerDraw2 SH static index out of bounds')
+            return f'asuint(float4(unity_Builtins2Array[{j//7}u].{SH_INSTANCING_FIELDS[j%7]}))'
+        if i in bound_lightmap:
+            need(0<=j<2,'Unity PerDraw2 static index out of bounds');return f'asuint(unity_Builtins2Array[{j}u].unity_LightmapSTArray)'
+        if i in bound_uniform:
+            need(0<=j<8,'uniform PerDraw0 static index out of bounds');return f'asuint(transpose(unity_Builtins0Array[{j//4}u].unity_ObjectToWorldArray)[{j%4}])'
+        if i in bound_instancing:
+            need(j<16,'Unity PerDraw0 static index out of bounds');return instancing_register(j)
+        need(i in names and j in names[i],'unbound constant register b%d[%d]'%(i,j));slot=names[i][j];return 'uint4('+', '.join('asuint('+x+')' if x is not None else '0u' for x in slot)+')'
+    # Preserve the register address for dynamic reads. The helper dispatches
+    # across all named registers of that buffer, not just the first array.
+    # Padding/unmapped registers are not material properties; zero-fill follows
+    # the existing static register padding policy. Runtime equivalence untested.
+    def dynamic(m):
+        i,base=int(m[1]),int(m[2]);expr=m[3]
+        if i in bound_sh:
+            need(0<=base<14,'Unity PerDraw2 SH dynamic base out of bounds')
+            if i not in helpers:
+                h=[f'uint4 {prefix}ReadCB{i}(uint index) {{','    uint instanceIndex = index / 7u;','    uint field = index % 7u;']
+                for j,n in enumerate(SH_INSTANCING_FIELDS[:-1]):h.append(f'    if (field == {j}u) return asuint(float4(unity_Builtins2Array[instanceIndex].{n}));')
+                h.append(f'    return asuint(float4(unity_Builtins2Array[instanceIndex].{SH_INSTANCING_FIELDS[-1]}));');h.append('}');helpers[i]='\n'.join(h)
+            return f'{prefix}ReadCB{i}({base}u + {expr})'
+        if i in bound_lightmap:
+            need(0<=base<2,'Unity PerDraw2 dynamic base out of bounds')
+            if i not in helpers:
+                helpers[i]='\n'.join([f'uint4 {prefix}ReadCB{i}(uint index) {{','    return asuint(unity_Builtins2Array[index].unity_LightmapSTArray);','}'])
+            return f'{prefix}ReadCB{i}({base}u + {expr})'
+        if i in bound_uniform:
+            need(0<=base<8,'uniform PerDraw0 dynamic base out of bounds')
+            if i not in helpers:helpers[i]=f'uint4 {prefix}ReadCB{i}(uint index) {{ return asuint(transpose(unity_Builtins0Array[index >> 2u].unity_ObjectToWorldArray)[index & 3u]); }}'
+            return f'{prefix}ReadCB{i}({base}u + {expr})'
+        if i in bound_instancing:
+            need(base<16,'Unity PerDraw0 dynamic base out of bounds')
+            if i not in helpers:
+                # Logical original register address -> actual Unity instance and matrix column.
+                # Do not clamp instance IDs to the serialized flexible array length of two.
+                helpers[i]='\n'.join([f'uint4 {prefix}ReadCB{i}(uint index) {{','    uint instanceIndex = index >> 3u;','    uint column = index & 3u;',
+                    '    if ((index & 4u) == 0u) return asuint(transpose(unity_Builtins0Array[instanceIndex].unity_ObjectToWorldArray)[column]);',
+                    '    return asuint(transpose(unity_Builtins0Array[instanceIndex].unity_WorldToObjectArray)[column]);','}'])
+            return f'{prefix}ReadCB{i}({base}u + {expr})'
+        need(i in names and any(start<=base<start+count for start,count,_,_ in bound_arrays[i]),'dynamic/unresolved constant indexing')
+        if i not in helpers:
+            h=[f'uint4 {prefix}ReadCB{i}(uint index) {{','    uint4 value = uint4(0u,0u,0u,0u);']; covered=set()
+            for start,count,n,dim in bound_arrays[i]:
+                h.append(f'    if (index >= {start}u && index < {start+count}u) {{')
+                h.append(f'        uint j = index - {start}u;')
+                if dim==0:
+                    h.append('        value = asuint(transpose('+n+'[j / 4u])[j % 4u]);')
+                else:
+                    vals=['asuint('+n+'[j]'+('.'+c if dim>1 else '')+')' for c in 'xyzw'[:dim]]+['0u']*(4-dim)
+                    h.append('        value = uint4('+', '.join(vals)+');')
+                h.append('    }');covered.update(range(start,start+count))
+            for j,slot in sorted(names[i].items()):
+                if j not in covered:h.append(f'    if (index == {j}u) value = uint4('+', '.join('asuint('+x+')' if x is not None else '0u' for x in slot)+');')
+            h+=['    return value;','}'];helpers[i]='\n'.join(h)
+        return f'{prefix}ReadCB{i}({base}u + {expr})'
+    src=re.sub(r'^cbuffer facs_cb\d+[^\n]*\n','',src,flags=re.M)
+    src=re.sub(r'\bfacs_b(\d+)\[(\d+)\]',reg,src)
+    src=re.sub(r'\bfacs_b(\d+)\[\((\d+)u \+ (\([^\[\]\n]+?\)\.x)\)\]',dynamic,src)
+    need(not re.search(r'\bfacs_b\d+\b',src),'dynamic/unresolved constant indexing')
+    tex={};sam={}
+    for t in bindings.get('m_TextureParams',[]):
+        i=t['m_Index'];n=identifier(t['resolved_name']);s=t['m_SamplerIndex'];need(i not in tex,'duplicate texture index');tex[i]=n
+        if s>=0:
+            sn='sampler'+n if n.startswith(('_','unity_')) else 'sampler_'+n
+            need(s not in sam or sam[s]==sn,'shared sampler binding');sam[s]=sn
+    # Preserve the serialized SRV name, never infer a name from t# alone.
+    buffer_names={}
+    if re.search(r'^(?:Buffer<|StructuredBuffer<|ByteAddressBuffer )',src,flags=re.M):
+        for b in bindings.get('m_BufferParams',[]):
+            i=b.get('m_Index');n=b.get('resolved_name')
+            need(isinstance(i,int) and i>=0 and i not in buffer_names,'invalid/duplicate buffer binding')
+            buffer_names[i]=n
+    def texture(m):
+        typ,i=m.groups();i=int(i)
+        if typ.startswith(('Buffer<','StructuredBuffer<','ByteAddressBuffer')):
+            need(i in buffer_names and i not in tex,'unknown or ambiguous buffer t'+str(i))
+            tex[i]=identifier(buffer_names[i]);declare(tex[i],typ);return ''
+        need(i in tex and i not in buffer_names,'unknown or ambiguous texture t'+str(i));declare(tex[i],typ);return ''
+    def sampler(m):
+        typ,i=m.groups();i=int(i)
+        if i not in sam and inline_samplers and i in inline_samplers:
+            need(typ=='SamplerState','inline comparison sampler not qualified')
+            sam[i]=inline_samplers[i]
+        need(i in sam,'unknown sampler s'+str(i));declare(sam[i],typ);return '' 
+    # Re-emit canonical stride structs once for the entire stage combination.
+    src=re.sub(r'^struct facs_struct\d+ \{[^\n]*\};\n','',src,flags=re.M)
+    src=re.sub(r'^((?:Texture\w+|Buffer)<(?:float|int|uint)4>|StructuredBuffer<facs_struct\d+>|ByteAddressBuffer) facs_t(\d+) : register\(t\d+\);\n',texture,src,flags=re.M)
+    src=re.sub(r'^(Sampler\w+) facs_s(\d+) : register\(s\d+\);\n',sampler,src,flags=re.M)
+    src=re.sub(r'\bfacs_t(\d+)\b',lambda m:tex[int(m[1])],src);src=re.sub(r'\bfacs_s(\d+)\b',lambda m:sam[int(m[1])],src)
+    need(not re.search(r'\bfacs_(?:cb|t|s)\d+\b',src),'unresolved texture/sampler')
+    for old,new in [('Input',prefix+'Input'),('Output',prefix+'Output'),('main',prefix),('facs_icb',prefix+'ICB'),('facs_ftou',prefix+'FToU'),('facs_ftoi',prefix+'FToI')]:src=re.sub(r'\b'+old+r'\b',new,src)
+    return '\n'.join(helpers.values())+'\n'+src if helpers else src
+
+def fog_supported(st):
+    # -1 is the serialized Unknown/default mode, not a custom fog equation.
+    if st.get('fogMode',0)==0: return True
+    if st.get('fogMode')!=-1: return False
+    for k,n in [('fogStart','unity_FogStart'),('fogEnd','unity_FogEnd'),('fogDensity','unity_FogDensity')]:
+        d=st.get(k,{})
+        if d.get('val',0)!=0 or d.get('name','') not in ('','<noninit>',n): return False
+    c=st.get('fogColor',{})
+    return c.get('name','') in ('','<noninit>','unity_FogColor') and all(c.get(k,{}).get('val',0)==0 and c.get(k,{}).get('name','') in ('','<noninit>') for k in 'xyzw')
+
+def stencil_state(st):
+    ops={0:'Keep',1:'Zero',2:'Replace',3:'IncrSat',4:'DecrSat',5:'Invert',6:'IncrWrap',7:'DecrWrap'}
+    comps={1:'Never',2:'Less',3:'Equal',4:'LEqual',5:'Greater',6:'NotEqual',7:'GEqual',8:'Always'}
+    def val(d,default,enum=None):
+        n=d.get('name','');v=d.get('val',default)
+        if n not in ('','<noninit>'):return '['+identifier(n)+']'
+        need(isinstance(v,(int,float)) and int(v)==v,'invalid stencil value')
+        if enum is not None:
+            need(v in enum,'invalid stencil enum');return enum[v]
+        need(0<=v<=255,'invalid stencil mask/reference');return str(int(v))
+    scalars=[(label,val(st.get(k,{}),d),str(d)) for k,label,d in [('stencilRef','Ref',0),('stencilReadMask','ReadMask',255),('stencilWriteMask','WriteMask',255)]]
+    groups=[]
+    for k,suffix in [('stencilOp',''),('stencilOpFront','Front'),('stencilOpBack','Back')]:
+        items=[]
+        for f,label,d,enum in [('comp','Comp',8,comps),('pass','Pass',0,ops),('fail','Fail',0,ops),('zFail','ZFail',0,ops)]:
+            items.append((label+suffix,val(st.get(k,{}).get(f,{}),d,enum),enum[d]))
+        groups.append(items)
+    changed=[any(v!=d for _,v,d in group) for group in groups]
+    mixed=changed[0] and any(changed[1:])
+    if mixed:
+        # Only disjoint non-default common/face fields are unambiguous.
+        # Omit default common fields so they cannot override face-specific values.
+        need(not any(groups[0][i][1]!=groups[0][i][2] and any(g[i][1]!=g[i][2] for g in groups[1:]) for i in range(4)),'ambiguous common and face stencil state')
+    if not any(changed) and all(v==d for _,v,d in scalars):return []
+    selected=([x for g in groups for x in g if x[1]!=x[2]] if mixed else groups[1]+groups[2] if any(changed[1:]) else groups[0])
+    return ['Stencil {']+[' '+k+' '+v for k,v,_ in scalars+selected]+['}']
+
+@lru_cache(maxsize=256)
+def relift_cached(path, expected, research_fp64=False):
+    blob=Path(path).read_bytes()
+    need(hashlib.sha256(blob).hexdigest()==expected,'cached DXBC hash mismatch')
+    try:return lift(analyze(blob), explicit_gs_init=expected in EXPLICIT_GS_INIT_SHA256,research_fp64=research_fp64)
+    except (Unsupported,ValueError,TypeError,IndexError) as ex:raise Blocked('native HLSL unavailable: '+str(ex)) from ex
+
+def candidate_source(root, info, sha, research_fp64=False):
+    if not research_fp64 and sha not in EXPLICIT_GS_INIT_SHA256 and info.get('hlsl_file') and not ({'ftoi','ftou','div','resinfo'} & info.get('opcode_histogram',{}).keys()):
+        path=(root/info['hlsl_file']).resolve()
+        need(path.is_relative_to(root.resolve()) and path.is_file(),'cached HLSL unavailable')
+        return path.read_text(encoding='utf-8')
+    need(info.get('format')=='DXBC' and info.get('file'),'native HLSL unavailable')
+    path=(root/info['file']).resolve();need(path.is_relative_to(root.resolve()) and path.is_file(),'cached DXBC unavailable')
+    return relift_cached(str(path),sha,research_fp64)
+
+def grab_pass(pa,variants):
+    need(not variants and not pa.get('m_ProgramMask') and not pa.get('m_UseName'),'unexpected GrabPass programs')
+    need(not any(prog.get(k) for prog in pa.values() if isinstance(prog,dict) for k in ('m_SubPrograms','m_PlayerSubPrograms')),'unexpected GrabPass stage')
+    n=pa.get('m_TextureName','');need(isinstance(n,str),'invalid GrabPass texture')
+    if n:identifier(n)
+    t=tags(pa.get('m_Tags',{}));state_tags=tags(pa.get('m_State',{}).get('m_Tags',{}))
+    need(not t or not state_tags or t==state_tags,'conflicting GrabPass tags')
+    return ['  GrabPass {']+(['   '+quote(n)] if n else [])+(['   '+(t or state_tags)] if t or state_tags else [])+['  }']
+
+def extra_stage_inventory(variants,report):
+    groups={}
+    for v in variants:
+        if v['stage'] in ('progVertex','progFragment'):continue
+        k=(v['subshader'],v['pass'],v['stage']);g=groups.setdefault(k,{'subshader':k[0],'pass':k[1],'stage':k[2],'variants':[]})
+        g['variants'].append({'keywords':v.get('keywords_from_pass',[]),'binding_status':v['binding_status'],
+            'programs':[{'sha256':c['sha256'],'profile':report['unique_programs'].get(c['sha256'],{}).get('profile'),'ir_status':report['unique_programs'].get(c['sha256'],{}).get('ir_status')} for c in v['candidates']]})
+    return {'scope':'Inventory of extra stages; standalone geometry lift is experimental, hull/domain not reconstructed','stages':list(groups.values())}
+
+@lru_cache(maxsize=256)
+def stage_signatures(path, expected):
+    b=Path(path).read_bytes();need(hashlib.sha256(b).hexdigest()==expected,'geometry link DXBC SHA-256 mismatch')
+    ir=analyze(b);return ir['profile'],ir['signatures']
+
+def check_geometry_link(root,report,stages,allow_empty=False):
+    sigs=[]
+    for stage,profile in zip(stages,('vs_','ps_','gs_')):
+        sha=stage['candidates'][0]['sha256'];info=report['unique_programs'][sha]
+        need(info.get('file') and info.get('format')=='DXBC','geometry link missing DXBC')
+        path=(root/info['file']).resolve();need(path.is_relative_to(root.resolve()) and path.is_file(),'geometry link missing DXBC')
+        actual,s=stage_signatures(str(path),sha);need(actual.startswith(profile),'geometry link stage profile mismatch');sigs.append(s)
+    def link(producer,consumer,rasterizer=False):
+        try:
+            out=full_precision_signature(producer,'OSGN','OSG1','OSG5');inp=full_precision_signature(consumer,'ISGN','ISG1')
+        except ValueError as ex:raise Blocked(str(ex)) from ex
+        need((out or (allow_empty and out==[] and not rasterizer)) and inp is not None,'geometry link missing signatures')
+        # Rasterizer inputs do not need a preceding shader output. PrimitiveID
+        # in GS comes from IA; in PS with GS it must come from GS output.
+        generated={'SV_ISFRONTFACE','SV_SAMPLEINDEX','SV_COVERAGE'} if rasterizer else {'SV_PRIMITIVEID','SV_GSINSTANCEID'}
+        table={}
+        for item in out:
+            k=(item['semantic'].upper(),item['index']);need(k not in table and item.get('stream',0)==0,'geometry link duplicate/multistream output');table[k]=item
+        for item in inp:
+            k=(item['semantic'].upper(),item['index'])
+            if k[0] in generated:continue
+            v=table.get(k);need(v is not None and v['component_type']==item['component_type'] and v['mask'].bit_count()>=item['mask'].bit_count(),'geometry link incompatible semantic '+str(k))
+    link(sigs[0],sigs[2]);
+    if not (allow_empty and full_precision_signature(sigs[2],'OSGN','OSG1','OSG5')==[]): link(sigs[2],sigs[1],True)
+
+
+@lru_cache(maxsize=128)
+def empty_stage_ir(path,sha):
+    blob=Path(path).read_bytes();need(hashlib.sha256(blob).hexdigest()==sha,'empty stage DXBC hash mismatch')
+    return analyze(blob)
+
+def empty_stage_source(root,report,stages):
+    """Only original empty signatures / system-only geometry are handled here.
+    A synthetic transport semantic is never used by the original GS body.
+    These research paths require target compiler/runtime qualification."""
+    def read(v):
+        sha=v['candidates'][0]['sha256']; info=report['unique_programs'][sha]
+        path=(root/info['file']).resolve();need(path.is_relative_to(root.resolve()) and path.is_file(),'empty stage DXBC unavailable')
+        return empty_stage_ir(str(path),sha)
+    def sig(ir,output):return full_precision_signature(ir['signatures'], 'OSGN' if output else 'ISGN','OSG1' if output else 'ISG1','OSG5' if output and ir['profile'].startswith('gs_') else None)
+    def is_ret_only(ir):
+        return sig(ir,False)==[] and sig(ir,True)==[] and [i['name'] for i in ir['instructions'] if i['name']!='dcl_global_flags']==['ret'] and all(i['name']!='dcl_global_flags' or i['tokens'] in (['0100086a'],['0100006a']) for i in ir['instructions'])
+    vs,ps=map(read,stages[:2]);src={};flags=[]
+    if len(stages)==3:
+        gs=read(stages[2]);inputs=sig(gs,False);outputs=sig(gs,True)
+        if is_ret_only(vs) and inputs and all(x['semantic'].upper() in ('SV_PRIMITIVEID','SV_GSINSTANCEID') for x in inputs):
+            src['progVertex']='// Original VS has empty signatures and returns immediately. Transport value is not read by GS.\nfloat4 main() : SV_Position { return float4(0,0,0,1); }\n'
+            src['progGeometry']=lift(gs,system_only_gs=True)
+            flags.append('EMPTY_VS_SYSTEM_ONLY_GS_TRANSPORT')
+        elif outputs==[] and all(i['name'].startswith('dcl_') or i['name']=='ret' for i in gs['instructions']):
+            src['progGeometry']=lift(gs,no_emit_gs=True)
+            flags.append('ORIGINAL_ZERO_EMISSION_GS')
+    elif is_ret_only(vs) and is_ret_only(ps):
+        src={'progVertex':'// Original DXBC is ret-only with empty signatures.\nvoid main() { return; }\n', 'progFragment':'// Original DXBC is ret-only with empty signatures.\nvoid main() { return; }\n'}
+        flags.append('ORIGINAL_RET_ONLY_PASS')
+    return src,flags
+
+
+def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_sparse=False,sparse_records=None,diagnostic=None,allow_native=False,native_records=None,allow_unresolved_sampler=False,sampler_calibration=None,*, scoped_selection=None,export_name=None):
+    need(sampler_calibration is None or (allow_native and native_records is not None),"sampler calibration requires research qualification record")
+    need(not allow_unresolved_sampler or (allow_native and allow_sparse and native_records is not None),"unresolved sampler is non-installable audit only")
+    def context(**fields):
+        if diagnostic is not None:diagnostic.clear();diagnostic.update(fields)
+    context(phase="metadata")
+    folder=root/s['folder'];parsed=json.loads((folder/'metadata.json').read_text(encoding='utf-8'))['m_ParsedForm'];vv=repair_variant_keywords(parsed,json.loads((folder/'variants.json').read_text(encoding='utf-8')))
+    need(not s['errors'],'extraction error');
+    need(not any(prog.get('m_PlayerSubPrograms') for sub in parsed.get('m_SubShaders',[]) for pa in sub.get('m_Passes',[]) for prog in pa.values() if isinstance(prog,dict)), 'modern PlayerSubPrograms mapping not qualified');need(not parsed.get('m_Dependencies'),'shader dependencies')
+    if scoped_selection is not None:
+        # An independently matched original program tuple, exported as an
+        # isolated pass. Never insert an alias into the ordinary shader domain.
+        si,pi,selected=scoped_selection
+        sub=parsed['m_SubShaders'][si]
+        pa=sub['m_Passes'][pi]
+        need(pa.get('m_Type',0)==0,'scoped selection must be a programmable pass')
+        stage_variants=[v for v in vv if v['subshader']==si and v['pass']==pi and frozenset(v['keywords_from_pass'])==selected]
+        vv=[dict(v,subshader=0,**{'pass':0}) for v in stage_variants]
+        parsed=dict(parsed,m_SubShaders=[dict(sub,m_Passes=[pa])],m_FallbackName='')
+    context(phase="fallback")
+    fallback_name=parsed.get('m_FallbackName','')
+    if fallback_name:
+        if resolve is None:
+            need(fallback_name in ('Diffuse','VertexLit'),'custom fallback not reconstructed');fallback=LEGACY_ALIASES[fallback_name]
+        else:fallback=resolve(fallback_name,'Fallback')
+    else:fallback=None
+    context(phase="properties")
+    name=export_name or recovered_names(namespace,report.get('shaders',[])).get(s['folder'],namespace+'/'+s['name']);lines=['// EXPERIMENTAL desktop reconstruction; verify in Unity. Not original source.','Shader '+quote(name),' {',' Properties {']
+    for p in parsed['m_PropInfo']['m_Props']:
+        text=prop(p);need(not text.startswith('//'),'unsupported property');lines.append('  '+text)
+    lines.append(' }');passed=0
+    for si,sub in enumerate(parsed['m_SubShaders']):
+        lines+=[' SubShader {','  '+tags(sub['m_Tags']),f'  LOD {sub["m_LOD"]}']
+        for pi,pa in enumerate(sub['m_Passes']):
+            context(phase="pass",subshader=si,passIndex=pi)
+            variants=[v for v in vv if v['subshader']==si and v['pass']==pi]
+            kind=pa.get('m_Type',0)
+            if kind==2:
+                lines+=grab_pass(pa,variants);continue
+            if kind==1:
+                need(resolve is not None and pa.get('m_UseName') and not variants and not pa.get('m_ProgramMask'),'unresolved UsePass')
+                lines.append('  UsePass '+quote(resolve(pa['m_UseName'],'UsePass')));passed+=1;continue
+            need(kind==0 and not pa.get('m_UseName'),'special pass')
+            need(all(v['binding_status']=='MATCHED' for v in variants),'unresolved variant')
+            tessellation=allow_native and any(v['stage'] in ('progHull','progDomain') for v in variants)
+            need(all(v['stage'] in (('progVertex','progFragment','progHull','progDomain','progGeometry') if tessellation else ('progVertex','progFragment','progGeometry')) for v in variants),'extra GPU stage')
+            geometry=any(v['stage']=='progGeometry' for v in variants)
+            context(phase="domain",subshader=si,passIndex=pi,stages=sorted({v["stage"] for v in variants}))
+            domain,fixed,groups=plan(pa,variants,allow_sparse,allow_native)
+            native_groups=[scope for scope,_ in groups if scope.startswith("native:")]
+            if native_groups:
+                need(native_records is not None,"native shortcut requires qualification record")
+                native_records.append({"subshader":si,"passIndex":pi,"model":native_groups,"observedCount":len(domain),"qualification":"UNVERIFIED_TARGET_PRAGMA_EXPANSION"})
+            missing=expanded_domain(fixed,groups)-set(domain) if allow_sparse else set()
+            if missing and sparse_records is not None:
+                missing_keys=[sorted(k) for k in sorted(missing,key=lambda x:tuple(sorted(x)))]
+                record={"subshader":si,"passIndex":pi,"observedCount":len(domain),"declaredCount":len(domain)+len(missing),"missingKeywords":missing_keys}
+                if allow_native and len(missing_keys)>4096:
+                    record.update(missingCount=len(missing_keys),missingSha256=hashlib.sha256(json.dumps(missing_keys,separators=(',',':')).encode()).hexdigest(),missingKeywords=missing_keys[:128],missingKeywordsTruncated=True)
+                sparse_records.append(record)
+            dynamic=set().union(*domain)-fixed
+            blocks=[];markers={};uses_dither=False;uses_instancing=False;uses_procedural=allow_native and any('PROCEDURAL_INSTANCING_ON' in k for k in domain);instancing_layouts=set();instancing_branch_builtins=[];instancing_evidence=[]
+            has_qualified_fp64=False
+            for keywords,stages in sorted(domain.items(),key=lambda x:tuple(sorted(x[0]))):
+                decls={};layouts={};used_builtins=set();code=[]
+                context(phase="stage_link",subshader=si,passIndex=pi,keywords=sorted(keywords),programs=[v["candidates"][0]["sha256"] for v in stages])
+                research_sources={}
+                if tessellation:
+                    from tess_research import hull_program,domain_program,sig,check_link,signature_key,patch_signature
+                    irs=[]
+                    for v in stages:
+                        sha=v['candidates'][0]['sha256'];info=report['unique_programs'][sha];path=(root/info['file']).resolve();need(path.is_relative_to(root.resolve()) and path.is_file(),'tessellation DXBC missing');irs.append(empty_stage_ir(str(path),sha))
+                    vs,ps,hs,ds=irs[:4]
+                    check_link(sig(vs,True),sig(hs));check_link(sig(hs,True),sig(ds))
+                    if geometry:
+                        gs=irs[4];check_link(sig(ds,True),[x for x in sig(gs) if x['semantic'].upper() not in ('SV_PRIMITIVEID','SV_GSINSTANCEID')]);check_link(sig(gs,True),sig(ps),True)
+                    else:check_link(sig(ds,True),sig(ps),True)
+                    need(INSTANCING_KEY not in keywords,'tessellation instancing not qualified')
+                    need([signature_key(x) for x in patch_signature(hs,True)]==[signature_key(x) for x in patch_signature(ds,True)],'tessellation patch constant interface mismatch')
+                    need(native_records is not None,'tessellation requires qualification record')
+                    rec={'subshader':si,'passIndex':pi,'model':['TRIANGULAR_TESSELLATION'],'qualification':'UNVERIFIED_TARGET_STAGE_INTERFACE'}
+                    if rec not in native_records:native_records.append(rec)
+                if allow_native and not tessellation:
+                    # Only inspect unusual stages; ordinary output remains identical.
+                    unusual=any(report['unique_programs'][v['candidates'][0]['sha256']].get('native_reason')=='missing legacy input/output signature' for v in stages)
+                    if geometry:
+                        try:check_geometry_link(root,report,stages)
+                        except Blocked as ex:
+                            if str(ex)!='geometry link missing signatures':raise
+                            unusual=True
+                    if unusual:
+                        research_sources,flags=empty_stage_source(root,report,stages)
+                        if flags:
+                            need(native_records is not None,'research stage requires qualification record')
+                            for f in flags:
+                                rec={'subshader':si,'passIndex':pi,'model':[f],'qualification':'UNVERIFIED_TARGET_STAGE_INTERFACE'}
+                                if rec not in native_records:native_records.append(rec)
+                if geometry and not tessellation:check_geometry_link(root,report,stages, bool(research_sources))
+                for v,prefix in zip(stages,('FACSVert','FACSFrag','FACSHull','FACSDomain','FACSGeom') if tessellation else ('FACSVert','FACSFrag','FACSGeom')):
+                    sha=v['candidates'][0]['sha256'];info=report['unique_programs'][sha]
+                    context(phase='stage',subshader=si,passIndex=pi,keywords=sorted(keywords),stage=v['stage'],sha256=sha,profile=info.get('profile'),file=info.get('file'),native_reason=info.get('native_reason'),opcode_histogram=info.get('opcode_histogram',{}),bindings=v['bindings'])
+                    need(info.get('validation',{}).get('status') not in ('COMPILE_FAILED','ERROR'),'FXC failed')
+                    bool_verified=False
+                    if any(p.get('m_Type')==2 for cb in v['bindings'].get('m_ConstantBuffers',[]) for p in cb.get('m_VectorParams',[])):
+                        path=(root/info['file']).resolve();need(path.is_relative_to(root.resolve()) and path.is_file(),'bool verification DXBC unavailable');blob=path.read_bytes();need(hashlib.sha256(blob).hexdigest()==sha,'bool verification DXBC hash mismatch');bool_verified=verify_bool_reads(analyze(blob),v['bindings'])
+                    if tessellation and v['stage'] in ('progHull','progDomain'):
+                        funcs,wrapper=(hull_program(hs) if v['stage']=='progHull' else domain_program(ds))
+                        code.extend(stage_source(src,v,p,decls,layouts,used_builtins,bool_verified) for p,src in funcs);code.append(wrapper);continue
+                    fp64=allow_native and sha==QUALIFIED_FP64_SHA256
+                    has_qualified_fp64|=fp64
+                    inline={};unresolved_inline=[]
+                    if allow_native:
+                        from sampler_research import inline_bindings
+                        subprograms=pa.get(v['stage'],{}).get('m_SubPrograms',[])
+                        # Older saved analyses can omit the serialized program
+                        # table and retain only resolved bindings and programs.
+                        sp=subprograms[v['variant']] if subprograms else {}
+                        if sp.get('m_Samplers'):
+                            path=(root/info['file']).resolve();need(path.is_relative_to(root.resolve()) and path.is_file(),'sampler DXBC unavailable')
+                            inline=inline_bindings(path,sha,sp['m_Samplers'],v['bindings'],unresolved=unresolved_inline if allow_unresolved_sampler else None,calibration=sampler_calibration if s.get('unity_version')==SOURCE_VERSION else None)
+                    if fp64 or (inline and not unresolved_inline):
+                        need(native_records is not None,'FP64/inline sampler requires qualification record')
+                        calibrated=bool(sampler_calibration and inline and any(x['sampler'] in (85,86) and x['bindPoint'] in inline for x in sp.get('m_Samplers',[])))
+                        rec={'subshader':si,'passIndex':pi,'model':(['FP64_PRECISE'] if fp64 else [])+(['CALIBRATED_INLINE_SAMPLER' if calibrated else 'RDEF_INLINE_SAMPLER'] if inline and not unresolved_inline else []),'qualification':'UNVERIFIED_TARGET_COMPILER'}
+                        if calibrated:rec['calibrationInputSha256']=sampler_calibration['inputSha256']
+                        if rec not in native_records:native_records.append(rec)
+                    code.append(stage_source(research_sources[v['stage']] if v['stage'] in research_sources else candidate_source(root,info,sha,fp64),v,prefix,decls,layouts,used_builtins,**({"bool_verified":True} if bool_verified else {}),**({"allow_uniform":True,"allow_procedural":True,"inline_samplers":inline,"allow_dither":allow_sparse} if allow_native else {})))
+                    if unresolved_inline:
+                        rec={'subshader':si,'passIndex':pi,'stage':v['stage'],'keywords':sorted(keywords),'model':['UNRESOLVED_INLINE_SAMPLER'],'qualification':'BLOCKED_UNRESOLVED_SERIALIZED_STATE','states':unresolved_inline}
+                        if rec not in native_records:native_records.append(rec)
+                        code.append('#error FACS unresolved serialized inline sampler state: '+','.join(str(x) for x in sorted({a['code'] for a in unresolved_inline})))
+                context(phase="merged_declarations",subshader=si,passIndex=pi,keywords=sorted(keywords))
+                if 'unity_DitherMask' in used_builtins or 'samplerunity_DitherMask' in used_builtins:
+                    uses_dither=True
+                    need(native_records is not None and allow_native and allow_sparse,'dither resource audit only')
+                    rec={'subshader':si,'passIndex':pi,'model':['LOD_DITHER_TYPED_RESOURCE'],'qualification':'UNVERIFIED_TARGET_INCLUDE_AND_RESOURCE_BINDING'}
+                    if rec not in native_records:native_records.append(rec)
+                instancing_layouts.update(used_builtins&{'FACSInstancingPerDraw0','FACSInstancingPerDraw0Uniform'})
+                if used_builtins&{'FACSInstancingPerDraw0Uniform','FACSInstancingPerDraw0','FACSInstancingPerDraw2','FACSInstancingPerDraw2SH','unity_BaseInstanceID','unity_InstanceCount'}:
+                    need(INSTANCING_KEY in keywords or (uses_procedural and 'PROCEDURAL_INSTANCING_ON' in keywords),'instancing buffer outside instancing branch');uses_instancing=True
+                if 'unity_StereoEyeIndex' in used_builtins:
+                    need(not (set(keywords)&{INSTANCING_KEY,'PROCEDURAL_INSTANCING_ON','DOTS_INSTANCING_ON','UNITY_SINGLE_PASS_STEREO','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON'}),'legacy stereo index outside desktop/multipass domain')
+                if INSTANCING_KEY in keywords:
+                    remapped=referenced_instancing_remaps(used_builtins,code)
+                    raw_safe=set();unsafe=set()
+                    for v,src in zip(stages,code):
+                        reads=referenced_instancing_remaps(used_builtins,[src]);qualified=raw_instancing_remaps(v,reads);raw_safe.update(qualified);unsafe.update(reads-qualified)
+                    instancing_branch_builtins.append(unsafe)
+                    # Scope macro removal to the selected original branch. All Unity
+                    # includes have already been expanded; direct indexed reads
+                    # continue to use unity_Builtins2Array rather than these names.
+                    if remapped:
+                        instancing_evidence.append({'keywords':sorted(keywords),'remappedGlobals':sorted(remapped),'stages':[{'stage':v['stage'],'sha256':v['candidates'][0]['sha256'],'remappedGlobals':sorted(referenced_instancing_remaps(used_builtins,[src])),'bindings':v['bindings']} for v,src in zip(stages,code)]})
+                    if raw_safe and not unsafe:code=['#undef '+n for n in sorted(raw_safe)]+code
+                marker='facs_validation_branch_'+hashlib.sha256((str(si)+':'+str(pi)+':'+','.join(sorted(keywords))).encode()).hexdigest()[:20] if len(domain)>1 else ''
+                markers[keywords]=marker
+                blocks.append((keywords,(['   static const uint '+marker+' = 0u;'] if marker else [])+['   '+line for line in grouped_declarations(decls,layouts,used_builtins)]+code))
+            if 'FACSInstancingPerDraw0Uniform' in instancing_layouts:
+                need(allow_native and instancing_layouts=={'FACSInstancingPerDraw0Uniform'} and native_records is not None,'mixed uniform instancing layout')
+                native_records.append({'subshader':si,'passIndex':pi,'model':['UNIFORM_PERDRAW0'],'qualification':'UNVERIFIED_TARGET_INSTANCING_LAYOUT'})
+            if uses_procedural:
+                need(native_records is not None,'procedural instancing requires qualification record')
+                native_records.append({'subshader':si,'passIndex':pi,'model':['PROCEDURAL_INSTANCING_ORIGINAL_BODY'],'qualification':'UNVERIFIED_TARGET_INSTANCING_LAYOUT'})
+            if uses_instancing or uses_procedural:
+                context(phase='instancing',subshader=si,passIndex=pi,instancingEvidence=instancing_evidence)
+                need(any(scope=='global' and set(choices) in ([{frozenset(),frozenset({'PROCEDURAL_INSTANCING_ON'})},{frozenset(),frozenset({INSTANCING_KEY}),frozenset({'PROCEDURAL_INSTANCING_ON'})}] if uses_procedural else [{frozenset(),frozenset({INSTANCING_KEY})}]) for scope,choices in groups),'instancing must be an independent global keyword pair')
+                need(not any(b & INSTANCING_REMAP for b in instancing_branch_builtins),'instancing branch has implicit Unity matrix/lighting remap')
+            if validation_plan is not None:
+                validation_plan.append({'subshader':si,'passIndex':pi,'passCount':len(sub['m_Passes']),
+                    'name':pa['m_State'].get('m_Name',''),
+                    'variants':[{'observed':sorted(k),'keywords':sorted(k&dynamic),'marker':markers[k],
+                                 **{n:v['candidates'][0]['sha256'] for n,v in zip(('vertexSha256','fragmentSha256','hullSha256','domainSha256','geometrySha256') if tessellation else ('vertexSha256','fragmentSha256','geometrySha256'),stages)}}
+                                for k,stages in sorted(domain.items(),key=lambda x:tuple(sorted(x[0]))) ]})
+            # Independently named stage I/O structs link by HLSL semantics.
+            context(phase='render_state',subshader=si,passIndex=pi)
+            st=pa['m_State'];need(not st.get('rtSeparateBlend'),'MRT separate blend');need(fog_supported(st),'explicit fog state')
+            stencil=stencil_state(st)
+            lines+=['  Pass {']
+            if st.get('m_Name'):lines.append('   Name '+quote(st['m_Name']))
+            lines+=['   '+tags(st.get('m_Tags',{}))]+['   '+x for x in state(st) if not x.startswith('//')]
+            lines+=['   '+x for x in stencil]
+            lines+=['   HLSLPROGRAM','   #pragma only_renderers d3d11','   #pragma target 5.0']
+            if has_qualified_fp64:
+                # The full FXC optimization of this lifted program took over
+                # six minutes in Unity 2022.3.22f1. Limit the pragma to its pass.
+                lines.append('   #pragma skip_optimizations d3d11')
+            lines+=['   #pragma vertex FACSVert','   #pragma fragment FACSFrag']
+            if geometry:lines.append('   #pragma geometry FACSGeom')
+            if tessellation:lines+=['   #pragma hull FACSHull','   #pragma domain FACSDomain','   #pragma require tessellation tesshw']
+            fog_directives, fog_aliases=fog_snapshot(st,dynamic)
+            pragmas=directives(fixed,groups)
+            if uses_procedural:
+                original=next((x for x in pragmas if x.startswith('#pragma multi_compile ') and 'PROCEDURAL_INSTANCING_ON' in x.split()),None)
+                need(original and set(original.split()[2:]) in ({'_','PROCEDURAL_INSTANCING_ON'},{'_','INSTANCING_ON','PROCEDURAL_INSTANCING_ON'}),'unexpected procedural instancing directive')
+                pragmas=[('#pragma multi_compile_instancing' if x==original else x) for x in pragmas];pragmas.append('#pragma instancing_options procedural:FACSProceduralSetup')
+                if 'INSTANCING_ON' not in original.split():pragmas.append('#pragma skip_variants INSTANCING_ON')
+            elif uses_instancing:
+                # Unity recognizes the standard instancing feature and provides the built-in buffers.
+                need(pragmas.count('#pragma multi_compile _ INSTANCING_ON')==1,'unexpected instancing directive')
+                pragmas=[('#pragma multi_compile_instancing' if x=='#pragma multi_compile _ INSTANCING_ON' else x) for x in pragmas]
+            if 'FACSInstancingPerDraw0Uniform' in instancing_layouts:pragmas.append('#pragma instancing_options assumeuniformscaling')
+            lines+=['   '+x for x in pragmas+fog_directives]
+            # The original UnityCG legacy sampler2D helper is unused by lifted
+            # code. Hide only that include declaration in this offline audit.
+            if uses_dither:lines+=['   #define unity_DitherMask facs_unused_legacy_dither_mask']
+            lines+=['   #include "UnityCG.cginc"']
+            if uses_dither:lines+=['   #undef unity_DitherMask']
+            if uses_procedural:
+                # Original DXBC already contains setup arithmetic (or does not
+                # use it). Do not invoke Unity's setup a second time.
+                lines+=['#if defined(UNITY_PROCEDURAL_INSTANCING_ENABLED)','void FACSProceduralSetup() {}','#endif']
+            for bi,(keywords,block) in enumerate(blocks):
+                if len(blocks)>1:lines.append(('#if ' if bi==0 else '#elif ')+condition(keywords,dynamic,fog_aliases))
+                lines+=block
+            if len(blocks)>1:lines+=['#else','#error FACS unexpected keyword combination','#endif']
+            lines+=['   ENDHLSL','  }'];passed+=1
+        lines+=[' }']
+    need(passed,'no executable passes');lines+=[' Fallback '+(quote(fallback) if fallback else 'Off'),'}'];return name,'\n'.join(lines)+'\n'
+
+def diagnostic_program(root, report, sha):
+    """Small verified evidence for unresolved declarations/signatures. Never
+    re-read a bundle or influence eligibility based on diagnostic success."""
+    row={'sha256':sha}
+    try:
+        info=report['unique_programs'][sha]
+        if info.get('format')!='DXBC' or not info.get('file'):
+            row['error']='DXBC unavailable';return row
+        path=(root/info['file']).resolve()
+        need(path.is_relative_to(root.resolve()) and path.is_file(),'diagnostic DXBC unavailable')
+        blob=path.read_bytes();need(hashlib.sha256(blob).hexdigest()==sha,'diagnostic DXBC SHA-256 mismatch')
+        ir=analyze(blob)
+        row.update(profile=ir.get('profile'),chunks=ir['chunks'],signatures=ir['signatures'])
+        # Include the exact instruction words for declaration flags, input/output
+        # ranges and resource types. Limit to 64 rows per program, report truncation.
+        wanted={'dcl_global_flags','dcl_index_range','dcl_input','dcl_input_sgv','dcl_input_siv','dcl_input_ps','dcl_input_ps_sgv','dcl_input_ps_siv','dcl_output','dcl_output_sgv','dcl_output_siv','dcl_resource','dcl_sampler','dcl_constant_buffer','dcl_gs_input_primitive','dcl_gs_output_primitive_topology'}
+        records=[i for i in ir['instructions'] if i['name'] in wanted]
+        row['declarations']=records[:64];row['declarationsOmitted']=max(0,len(records)-64)
+    except (OSError,ValueError,TypeError,KeyError,IndexError) as ex:row['error']=str(ex)
+    return row
+
+
+def write_shader_metadata(source, destination, item, report, diagnostics):
+    """Export repaired data and align blocker evidence with the emitted pass inventory."""
+    md=json.loads((source/'metadata.json').read_text(encoding='utf-8'))
+    raw=json.loads((source/'variants.json').read_text(encoding='utf-8'))
+    try:
+        repaired=repair_variant_keywords(md['m_ParsedForm'],raw)
+        (destination/'variants.json').write_text(json.dumps(repaired,indent=2,ensure_ascii=False),encoding='utf-8')
+        (destination/'reconstructed.shaderlab.txt').write_text(skeleton(md,repaired),encoding='utf-8')
+        if item['status']=='BLOCKED' and any(v['stage'] not in ('progVertex','progFragment') for v in repaired):
+            inventory=extra_stage_inventory(repaired,report)
+            (destination/'ExtraStages.json').write_text(json.dumps(inventory,indent=2,ensure_ascii=False),encoding='utf-8')
+            for d in diagnostics:
+                if d['folder']==item['folder'] and d['reason']=='extra GPU stage':
+                    d['extraStageEvidence']=[x for x in inventory['stages'] if x['subshader']==d.get('subshader') and x['pass']==d.get('passIndex')]
+        if item['status']=='BLOCKED' and 'keyword domain' in item.get('reason',''):
+            domains=inspect_domain(md['m_ParsedForm'],repaired)
+            (destination/'VariantDomain.json').write_text(json.dumps(domains,indent=2,ensure_ascii=False),encoding='utf-8')
+            for d in diagnostics:
+                if d['folder']==item['folder']:
+                    d['domainEvidence']=[x for x in domains['passes'] if x['subshader']==d.get('subshader') and x['pass']==d.get('passIndex')]
+    except (KeyError,ValueError,TypeError,IndexError):
+        for filename in ('variants.json','reconstructed.shaderlab.txt'):
+            shutil.copy2(source/filename,destination/filename)
+    shutil.copy2(source/'metadata.json',destination/'metadata.json')
+
+
+def export_report(root,project,allow_sparse=False,*, output_parent=None,compatibility=True):
+    """Keep the original Python API default for existing integrations."""
+    project=Path(project).resolve()
+    try:
+        if output_parent is not None:
+            return _export_report(root,project,allow_sparse,Path(output_parent).resolve(),compatibility)
+        need((project/'Assets').is_dir() and (project/'ProjectSettings/ProjectVersion.txt').is_file(),'not a Unity project')
+        with publish_lock(project):
+            return _export_report(root,project,allow_sparse,None,compatibility)
+    except ExportConflict as ex:
+        raise Blocked(str(ex)) from ex
+
+
+def _export_report(root,project,allow_sparse,output_parent,compatibility):
+    root=Path(root).resolve();project=Path(project).resolve();need((project/'Assets').is_dir() and (project/'ProjectSettings/ProjectVersion.txt').is_file(),'not a Unity project')
+    r=json.loads((root/'report.json').read_text(encoding='utf-8'));need(r['status'] in ('EXTRACTED','PARTIAL'),'analysis did not finish')
+    calibration=installed_calibration() if any(s.get('unity_version')==SOURCE_VERSION for s in r['shaders']) else None
+    need(re.fullmatch(r'[0-9a-f]{64}',r['input_sha256']),'invalid analysis input SHA-256')
+    identifiers=set()
+    object_ids=set()
+    export_names=set()
+    for shader in r['shaders']:
+        relative=Path(shader['folder'])
+        folder=(root/relative).resolve()
+        need(folder!=root and folder.is_relative_to(root),'shader folder escapes the saved analysis')
+        identifier=folder.relative_to(root).as_posix().casefold()
+        need(identifier not in identifiers,'duplicate shader identifier: '+shader['folder'])
+        identifiers.add(identifier)
+        if 'serialized_file' in shader and 'path_id' in shader:
+            object_id=(shader['serialized_file'].casefold(),str(shader['path_id']))
+            need(object_id not in object_ids,'duplicate serialized shader identity: '+shader['folder'])
+            object_ids.add(object_id)
+        name=relative.name.rstrip(' .').casefold()
+        need(name and name not in export_names,'duplicate shader export folder: '+relative.name)
+        export_names.add(name)
+    namespace=('FACS/Recovered/' if compatibility else 'Recovered/')+r['input_sha256'][:12]
+    parent=output_parent if output_parent is not None else project/'Assets'/('FACSRecoveredShaders' if compatibility else 'RecoveredShaders')
+    if output_parent is not None:
+        need(not any(part.lower() in ('assets','packages') for part in parent.parts) and not parent.is_relative_to(root),'staged export must be outside Assets, Packages and the source analysis')
+    plain_path(parent)
+    target=parent/r['input_sha256'][:12]
+    plain_path(target)
+    need(output_parent is None or not target.exists(),'export already exists; use a new staging folder: '+str(target))
+    published=published_shaders(target,r['input_sha256']) if output_parent is None else {}
+    destination=target/('Batch-'+uuid.uuid4().hex) if target.exists() else target
+    names=recovered_names(namespace,r.get('shader_catalog',r['shaders']))
+    by_key={s['folder']:s for s in r['shaders']}
+    published_passes={}
+
+    def existing(s):
+        return published.get(Path(s['folder']).name.casefold())
+
+    def checked_existing(s):
+        row,source=existing(s)
+        need(row['original']==s['name'],'published shader identity does not match the saved analysis')
+        name,passes=shader_declarations(source,passes=True)
+        need(name==quote(row['shader'])[1:-1],'published ShaderLab name changed: '+str(source))
+        published_passes[s['folder']]=passes
+        return row
+
+    if output_parent is not None:parent.mkdir(parents=True,exist_ok=True)
+    # Stage outside Assets, publish once to avoid importing half-written shaders.
+    with staging_directory(parent if output_parent is not None else project,'shaderreforge-export-') as tmp:
+        stage=tmp/target.name;stage.mkdir();items=[];results={};diagnostics=[];reused=[]
+        def read_parsed(s):
+            need(s['folder'] in by_key,'dependency analysis unavailable: '+s['name'])
+            if existing(s) and s['folder'] not in published_passes:checked_existing(s)
+            return json.loads((root/s['folder']/'metadata.json').read_text(encoding='utf-8'))['m_ParsedForm']
+        for s in r['shaders']:
+            if existing(s):
+                names[s['folder']]=existing(s)[0]['shader']
+        graph=DependencyGraph(namespace,r.get('shader_catalog',r['shaders']),read_parsed,names=names,available_passes=published_passes.get)
+        def build(s):
+            key=s['folder']
+            if key in results:return results[key]['status']=='DESKTOP_CANDIDATE'
+            need(key in by_key,'dependency analysis unavailable: '+s['name'])
+            s=by_key[key]
+            if existing(s):
+                row=checked_existing(s)
+                results[key]=row
+                return row['status']=='DESKTOP_CANDIDATE'
+            f=stage/Path(key).name;f.mkdir(exist_ok=True);item={'original':s['name'],'folder':f.name}
+            graph.active.add(key);failure_context={}
+            try:
+                plan_rows=[];sparse=[];native=[]
+                n,src=assemble(root,s,r,namespace,lambda ref,kind:graph.resolve(key,ref,kind,build),plan_rows,allow_sparse,sparse,failure_context,True,native,sampler_calibration=calibration,export_name=names[key])
+                (f/'Recovered.shader').write_text(src,encoding='utf-8',newline='\n')
+                (f/'ValidationPlan.json').write_text(json.dumps({'version':1,'shader':n,'sourceSha256':hashlib.sha256(src.encode('utf-8')).hexdigest(),'passes':plan_rows,**({'observedOnly':True} if sparse else {})},indent=2,ensure_ascii=False),encoding='utf-8')
+                item.update(status='OBSERVED_ONLY_CANDIDATE' if sparse else 'DESKTOP_CANDIDATE',shader=n)
+                if native:item['reconstructionModels']=native
+                if sparse:
+                    item['reason']='sparse keyword domain: observed variants only; missing combinations intentionally fail compilation; not eligible for automatic A/B'
+                    (f/'SparseCoverage.json').write_text(json.dumps({'scope':'Partial experimental shader; missing states are not reconstructed','passes':sparse},indent=2),encoding='utf-8')
+            except (Blocked,KeyError,ValueError,TypeError,IndexError) as ex:
+                item.update(status='BLOCKED',reason=str(ex))
+                diag={'folder':f.name,'original':s['name'],'reason':str(ex),**failure_context}
+                shas=([diag['sha256']] if 'sha256' in diag else diag.get('programs',[]))
+                if shas:diag['programEvidence']=[diagnostic_program(root,r,sha) for sha in dict.fromkeys(shas)]
+                diagnostics.append(diag)
+            finally:graph.active.remove(key)
+            if graph.edges[key]:item['dependencies']=graph.edges[key]
+            results[key]=item
+            return item['status']=='DESKTOP_CANDIDATE'
+        for s in r['shaders']:
+            if existing(s):
+                reused.append(existing(s)[0])
+                continue
+            build(s);item=results[s['folder']];f=stage/item['folder']
+            write_shader_metadata(root/s['folder'], f, item, r, diagnostics)
+            (f/'Recovery.json').write_text(json.dumps(item,indent=2,ensure_ascii=False),encoding='utf-8');items.append(item)
+        summary={'export_version':'0.7.0-preview','observed_sparse_enabled':allow_sparse,'analysis_version':r.get('version'),'input':r['input'],'input_sha256':r['input_sha256'],'analysis':str(root),'selected':len(items),'excluded':len(r['excluded_shaders']),'statuses':dict(collections.Counter(i['status'] for i in items)),'shaders':items}
+        if reused:summary['reused']=len(reused)
+        if not items and target.exists():
+            print('PROJECT EXPORT '+str(target),flush=True)
+            print(f'Reused {len(reused)} existing shaders',flush=True)
+            return summary
+        if output_parent is None:
+            check_shader_names(project/'Assets',[quote(row['shader'])[1:-1] for row in items if 'shader' in row])
+        (stage/'BlockerDiagnostics.json').write_text(json.dumps({'scope':'First blocking location per shader; not exhaustive; source analysis unchanged; bounded DXBC declaration/signature evidence and failing keyword domain where available','input_sha256':r['input_sha256'],'reasons':dict(collections.Counter(d['reason'] for d in diagnostics)),'blocked':diagnostics},indent=2,ensure_ascii=False),encoding='utf-8')
+        (stage/'ExportReport.json').write_text(json.dumps(summary,indent=2,ensure_ascii=False),encoding='utf-8')
+        parent.mkdir(parents=True,exist_ok=True)
+        need(not destination.exists(),'export destination was created during staging')
+        stage.rename(destination)
+    print('PROJECT EXPORT '+str(target),flush=True);print(json.dumps(summary['statuses']),flush=True);return summary
+
+if __name__=='__main__':
+    import argparse
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('analysis')
+    p.add_argument('project')
+    p.add_argument('--stage-export',help='Prepare the export under a new folder outside Unity Assets and Packages')
+    p.add_argument('--observed-sparse',action='store_true',help='Opt in to incomplete sparse-domain candidates with explicit missing-state errors')
+    p.add_argument('--legacy-export',action='store_true',help='Use Assets/FACSRecoveredShaders and FACS/Recovered shader names')
+    a=p.parse_args()
+    export_report(a.analysis,a.project,a.observed_sparse,output_parent=a.stage_export,compatibility=a.legacy_export)
