@@ -30,6 +30,7 @@ namespace ShaderReforge.Editor
         private Action<int, string> finished;
         private readonly StringBuilder response = new StringBuilder();
         private bool jsonResponse;
+        private bool windowVisible;
 
         [Serializable] private sealed class Discovery { public Input[] inputs; public string[] errors; }
         [Serializable] private sealed class Input
@@ -91,12 +92,12 @@ namespace ShaderReforge.Editor
             legacyExport = EditorPrefs.GetBool(Pref + "LegacyExport", false);
             excludeKnown = EditorPrefs.GetBool(Pref + "ExcludeKnown", true);
             excludePostprocessing = EditorPrefs.GetBool(Pref + "ExcludePostprocessing", true);
-            EditorApplication.update += Poll;
+            EditorApplication.update += Tick;
         }
 
         private void OnDisable()
         {
-            EditorApplication.update -= Poll;
+            EditorApplication.update -= Tick;
             Cancel();
             EditorPrefs.SetString(Pref + "Python", python);
             EditorPrefs.SetString(Pref + "Backend", external);
@@ -120,8 +121,21 @@ namespace ShaderReforge.Editor
             }
         }
 
+        private void OnBecameVisible() => windowVisible = true;
+        private void OnBecameInvisible() => windowVisible = false;
+
+        private void Tick()
+        {
+            if (process == null) return;
+            // Visible windows apply asynchronous UI changes before layout, not between layout and repaint.
+            if (windowVisible) Repaint();
+            else Poll();
+        }
+
         private void OnGUI()
         {
+            windowVisible = true;
+            if (Event.current.type == EventType.Layout) Poll();
             EditorGUILayout.LabelField("ShaderReforge", EditorStyles.boldLabel);
             EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.6", EditorStyles.miniLabel);
             using (new EditorGUI.DisabledScope(process != null))
@@ -198,18 +212,25 @@ namespace ShaderReforge.Editor
                         if (GUILayout.Button($"Decompile All ({loadable} files)")) StartDecompile(true);
                 }
             }
-            if (process != null)
+            bool busy = process != null;
+            using (new EditorGUI.DisabledScope(!busy))
             {
                 EditorGUI.ProgressBar(EditorGUILayout.GetControlRect(),
-                    Mathf.PingPong((float)EditorApplication.timeSinceStartup * .55f, 1f), activity);
-                if (GUILayout.Button("Cancel")) Cancel();
-                Repaint();
+                    busy ? Mathf.PingPong((float)EditorApplication.timeSinceStartup * .55f, 1f) : 0f,
+                    busy ? activity : "Idle");
+                if (GUILayout.Button("Cancel") && busy) Cancel();
             }
-            if (!string.IsNullOrEmpty(result)) EditorGUILayout.HelpBox(result, MessageType.Info);
+            EditorGUILayout.HelpBox(string.IsNullOrEmpty(result) ? "Ready." : result, MessageType.Info);
             using (new EditorGUILayout.HorizontalScope())
             {
-                if (Directory.Exists(runOutput) && GUILayout.Button("Open output folder")) EditorUtility.RevealInFinder(runOutput);
-                if (exports.Count > 0 && GUILayout.Button("Open recovered shaders")) EditorUtility.RevealInFinder(Path.GetDirectoryName(exports[0]));
+                // Directory existence can change independently of the Editor GUI event loop.
+                // Always reserve both controls; only their enabled state may change.
+                bool outputExists = Directory.Exists(runOutput);
+                using (new EditorGUI.DisabledScope(!outputExists))
+                    if (GUILayout.Button("Open output folder") && outputExists) EditorUtility.RevealInFinder(runOutput);
+                bool hasExport = exports.Count > 0;
+                using (new EditorGUI.DisabledScope(!hasExport))
+                    if (GUILayout.Button("Open recovered shaders") && hasExport) EditorUtility.RevealInFinder(Path.GetDirectoryName(exports[0]));
             }
             showLog = EditorGUILayout.Foldout(showLog, "Log", true);
             if (showLog)
@@ -481,7 +502,7 @@ namespace ShaderReforge.Editor
             if (jobs.Count == 0)
             {
                 result = $"Processed {completed} inputs   {failures} partial or failed   {exports.Count} project exports";
-                if (exports.Count > 0) AssetDatabase.Refresh();
+                if (exports.Count > 0) EditorApplication.delayCall += () => AssetDatabase.Refresh();
                 string project = Path.GetDirectoryName(Application.dataPath);
                 if (IsWithin(runOutput, Path.Combine(project, "ShaderReforgeAnalysis")))
                     output = NewOutput(project);
