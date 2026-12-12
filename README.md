@@ -10,3 +10,9 @@ Choose **Decompile Selected** or **Decompile All**. The two exclusion toggles ab
 The default export uses `Assets/RecoveredShaders` and `Recovered/<input hash>/…`. Older projects can use the legacy paths and ShaderLab names. DXBC is the decompilation backend.
 
 [Install](INSTALL.md) · [Migration](MIGRATION.md) · [Supported formats](SUPPORTED_FORMATS.md) · [Provenance](THIRD_PARTY_NOTICES.md) · [Changelog](CHANGELOG.md) · [Русский](README_RU.md)
+
+## License
+
+Copyright © 2026 akronman1 (original ShaderReforge contributions).
+
+Licensed under the Open Software License version 3.0 ([OSL-3.0](LICENSE)). Please read and expressly accept the license before using or redistributing the tool. Third-party terms and provenance are described in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The license does not automatically apply to input assets or recovered shaders merely because ShaderReforge processed them.

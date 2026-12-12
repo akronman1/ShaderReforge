@@ -10,3 +10,9 @@
 По умолчанию новые файлы находятся в `Assets/RecoveredShaders`, а имена шейдеров начинаются с `Recovered/<хеш входа>/`. Режим совместимости сохраняет прежний путь и имена. Backend декомпиляции работает с DXBC.
 
 [Установка](INSTALL.md) · [Миграция](MIGRATION.md) · [Форматы](SUPPORTED_FORMATS.md) · [Происхождение](THIRD_PARTY_NOTICES.md) · [Изменения](CHANGELOG.md)
+
+## Лицензия
+
+Copyright © 2026 akronman1 (оригинальные компоненты ShaderReforge).
+
+Licensed under the Open Software License version 3.0 ([OSL-3.0](LICENSE)). Перед использованием или распространением ознакомьтесь с условиями лицензии и явно примите их. Сведения о происхождении и сторонних компонентах приведены в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Лицензия программы не распространяется автоматически на входные ресурсы и восстановленные шейдеры только вследствие их обработки ShaderReforge.
