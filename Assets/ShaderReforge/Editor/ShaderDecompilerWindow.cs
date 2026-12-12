@@ -22,6 +22,7 @@ namespace ShaderReforge.Editor
         private string log = "", result = "", activity = "", resolvedPython = "", pythonSetting;
         private string selectionFile, runOutput;
         private bool exportProject = true, partial, settings, showLog, legacyExport;
+        private bool excludeKnown = true, excludePostprocessing = true;
         private int completed, failures, totalJobs;
         private Vector2 scroll, logScroll;
         private Process process;
@@ -88,6 +89,8 @@ namespace ShaderReforge.Editor
             python = EditorPrefs.GetString(Pref + "Python", EditorPrefs.GetString(PreviousPref + "Python", EditorPrefs.GetString(LegacyPref + "Python", "")));
             external = EditorPrefs.GetString(Pref + "Backend", EditorPrefs.GetString(PreviousPref + "Backend", EditorPrefs.GetString(LegacyPref + "Backend", "")));
             legacyExport = EditorPrefs.GetBool(Pref + "LegacyExport", false);
+            excludeKnown = EditorPrefs.GetBool(Pref + "ExcludeKnown", true);
+            excludePostprocessing = EditorPrefs.GetBool(Pref + "ExcludePostprocessing", true);
             EditorApplication.update += Poll;
         }
 
@@ -98,6 +101,8 @@ namespace ShaderReforge.Editor
             EditorPrefs.SetString(Pref + "Python", python);
             EditorPrefs.SetString(Pref + "Backend", external);
             EditorPrefs.SetBool(Pref + "LegacyExport", legacyExport);
+            EditorPrefs.SetBool(Pref + "ExcludeKnown", excludeKnown);
+            EditorPrefs.SetBool(Pref + "ExcludePostprocessing", excludePostprocessing);
         }
 
         private static string NewOutput(string project) =>
@@ -118,7 +123,7 @@ namespace ShaderReforge.Editor
         private void OnGUI()
         {
             EditorGUILayout.LabelField("ShaderReforge", EditorStyles.boldLabel);
-            EditorGUILayout.LabelField("From bytecode to source.", EditorStyles.miniLabel);
+            EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.6", EditorStyles.miniLabel);
             using (new EditorGUI.DisabledScope(process != null))
             {
                 using (new EditorGUILayout.HorizontalScope())
@@ -176,6 +181,15 @@ namespace ShaderReforge.Editor
                         legacyExport = EditorGUILayout.ToggleLeft("Use legacy export paths and shader names", legacyExport);
                     }
                 }
+                EditorGUI.BeginChangeCheck();
+                excludeKnown = EditorGUILayout.ToggleLeft("Exclude known Unity built-in shaders", excludeKnown);
+                excludePostprocessing = EditorGUILayout.ToggleLeft("Exclude Unity PostProcessing shaders", excludePostprocessing);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    EditorPrefs.SetBool(Pref + "ExcludeKnown", excludeKnown);
+                    EditorPrefs.SetBool(Pref + "ExcludePostprocessing", excludePostprocessing);
+                }
+                EditorGUILayout.LabelField("Filters apply to Decompile All only (name-based).", EditorStyles.miniLabel);
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     using (new EditorGUI.DisabledScope(selected == 0))
@@ -484,7 +498,11 @@ namespace ShaderReforge.Editor
             if (exportProject) args.Append(" --export-project ").Append(Quote(Path.GetDirectoryName(Application.dataPath)));
             if (exportProject && partial) args.Append(" --observed-sparse");
             if (exportProject && legacyExport) args.Append(" --legacy-export");
-            if (job.shaders == null) args.Append(" --include-known --include-postprocessing");
+            if (job.shaders == null)
+            {
+                if (!excludeKnown) args.Append(" --include-known");
+                if (!excludePostprocessing) args.Append(" --include-postprocessing");
+            }
             if (job.fallback) args.Append(" --reader unitypy");
             if (external.Length > 0) args.Append(" --decompiler ").Append(Quote(Path.GetFullPath(external)));
             StartProcess("shaderreforge.py", args.ToString(), $"Decompiling input {completed + 1}/{totalJobs}", false,

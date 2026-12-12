@@ -14,6 +14,8 @@ KNOWN_BUILTINS = frozenset({
     'Legacy Shaders/Transparent/Cutout/VertexLit','Legacy Shaders/Transparent/Cutout/Diffuse',
     'Particles/Standard Unlit','Particles/Standard Surface','Autodesk Interactive','UI/Unlit/Detail',
     'Mobile/Diffuse','Mobile/Bumped Diffuse','Mobile/Bumped Specular',
+    'Particles/Additive (Soft)','Legacy Shaders/Particles/Additive (Soft)',
+    'Legacy Shaders/Specular','Legacy Shaders/Transparent/Cutout/Specular',
 })
 
 def selection_reason(name, include_known=False, include_postprocessing=False, names=()):

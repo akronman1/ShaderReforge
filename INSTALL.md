@@ -1,9 +1,11 @@
 # Install ShaderReforge
 
-1. Install Unity and Python 3.10 or later. This release was tested on Windows with Unity 2022.3.22f1.
+1. Install Unity and Python 3.10 or later. The public.5 base was tested on Windows with Unity 2022.3.22f1; public.6 restores the selection filters and requires an Editor smoke test.
 2. In a clean project choose **Assets → Import Package → Custom Package** and import all items. The Editor-only product installs to `Assets/ShaderReforge/`. Open **Tools → ShaderReforge**.
 3. If interpreter detection fails, set the path under **Python and export options**. The built-in reader uses the Python standard library. The optional UnityPy reader uses a separate installation into the same Python environment.
 4. Choose an input and use a new analysis directory for each run. **Choose a new project output** prepares another analysis directory. Subsequent runs on the same input add files to the existing project export.
+
+The two exclusion toggles above the decompile buttons are enabled by default and saved in EditorPrefs. Turn off either to include that category in **Decompile All**. Explicit selections and their unambiguous dependencies bypass these filters. On the CLI, use `--include-known` and/or `--include-postprocessing` to opt in.
 
 Turn off **Create recovered shaders in Assets** to write analysis only. Enable **Use legacy export paths and shader names** to use `Assets/FACSRecoveredShaders` and `FACS/Recovered/…`.
 
