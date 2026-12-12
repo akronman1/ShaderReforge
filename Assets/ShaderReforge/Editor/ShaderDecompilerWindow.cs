@@ -470,6 +470,8 @@ namespace ShaderReforge.Editor
                 var sources = inputs.Where(i => all ? i.format != "Unrecognized" : i.selected.Count > 0).ToArray();
                 if (sources.Length == 0) return;
                 string project = Path.GetDirectoryName(Application.dataPath);
+                if (string.IsNullOrWhiteSpace(output))
+                    throw new InvalidOperationException("Choose an output directory before decompiling.");
                 string target = Path.GetFullPath(output);
                 if (new[] { Application.dataPath, Path.Combine(project, "Packages"), Path.Combine(project, "Library") }
                     .Any(folder => IsWithin(target, folder)))
@@ -493,6 +495,7 @@ namespace ShaderReforge.Editor
             {
                 Cancel();
                 result = exception.Message;
+                log += exception.ToString() + "\n";
             }
         }
 
@@ -584,6 +587,7 @@ namespace ShaderReforge.Editor
             {
                 Cancel();
                 result = exception.Message;
+                log += exception.ToString() + "\n";
             }
             Repaint();
         }
@@ -607,10 +611,17 @@ namespace ShaderReforge.Editor
 
         private void DeleteSelection()
         {
-            if (selectionFile == null) return;
-            try { File.Delete(selectionFile); }
-            catch (IOException ex) { log += ex.Message + "\n"; }
+            // Clear ownership before attempting cleanup; Unity may restore an empty string.
+            string path = selectionFile;
             selectionFile = null;
+            if (string.IsNullOrWhiteSpace(path)) return;
+            try { File.Delete(path); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                                       ex is ArgumentException || ex is NotSupportedException ||
+                                       ex is System.Security.SecurityException)
+            {
+                log += "Selection cleanup failed: " + ex.Message + "\n";
+            }
         }
 
         private void Cancel()
