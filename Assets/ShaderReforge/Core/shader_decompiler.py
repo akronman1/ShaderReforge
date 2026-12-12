@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""ShaderReforge 0.7.0-preview-public.5. From bytecode to source."""
+"""ShaderReforge. From bytecode to source."""
 import argparse, collections, hashlib, json, re, subprocess, sys, tempfile
 from pathlib import Path
-from unity_reader import native_objects, unitypy_objects
+from unity_reader import NameFilteredShader, native_objects, unitypy_objects
 from dxbc import analyze
 from gpu_programs import D3D11_COMPILER_PLATFORM, SegmentBudget, classify, program_blobs, unpack_program
 from reconstruct import skeleton, keyword_names
@@ -129,10 +129,18 @@ def run(args):
         report['shader_catalog'],included=selection_closure(reader(src),chosen,lambda name:name in args.shader_name,shader_folder)
     located=set()
     by_hash={};shader_count=material_count=discovered_shaders=0;decomp_attempts=0
-    for filename,pid,cl,unity,platform,obj,error in reader(src):
+    # Explicit selections (including dependency closure) retain full reads.
+    objects=(native_objects(src,shader_filter=lambda name:selection_reason(name,args.include_known,args.include_postprocessing))
+             if args.reader=='native' and not explicit and not (args.include_known and args.include_postprocessing)
+             else reader(src))
+    for filename,pid,cl,unity,platform,obj,error in objects:
         loc={'serialized_file':filename,'path_id':str(pid),'unity_version':unity,'build_target':platform}
         if cl==48 and (filename,str(pid)) in chosen:located.add((filename,str(pid)))
         if error:report['errors'].append(dict(loc,error=error,class_id=cl));continue
+        if isinstance(obj,NameFilteredShader):
+            discovered_shaders+=1
+            report['excluded_shaders'].append(dict(loc,name=obj.name,reason=obj.reason,name_only=True))
+            print('SKIP '+obj.reason+': '+obj.name,flush=True);continue
         ident=sha(filename.encode())[:8]+'_'+str(pid)
         if cl==21:
             material_count+=1;path=mats/(ident+'.json');write_json(path,obj)
@@ -219,7 +227,7 @@ def run(args):
 
 def main(argv=None):
     p=argparse.ArgumentParser(prog='shaderreforge',description=__doc__)
-    p.add_argument('--version',action='version',version='ShaderReforge 0.7.0-preview-public.6')
+    p.add_argument('--version',action='version',version='ShaderReforge 0.7.0-preview-public.7')
     p.add_argument('bundle')
     p.add_argument('-o','--output',required=True)
     p.add_argument('--reader',choices=('native','unitypy'),default='native')

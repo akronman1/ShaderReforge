@@ -32,3 +32,7 @@ The native reader bounds serialized metadata ranges. Per-file limits include 200
 The shader reader limits segment counts, expanded segment bytes and cumulative record bytes per shader. DXBC IR has token, instruction and signature quotas. A recognized GPU header indicates a structurally plausible payload. Raw SMOL-V streams expose a decoded size in their header. The Unity Vulkan wrapper additionally identifies the bounds of each encoded stage.
 
 [DXIL header](https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DxilContainer/DxilContainer.h) · [SPIR-V binary format](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#_physical_layout_of_a_spir_v_module_and_instruction) · [Metal library format observations](https://github.com/YuAo/MetalLibraryArchive)
+
+## Lighting keyword domains
+
+The default exporter only uses lighting shortcuts with measured Editor keyword inventories for Windows D3D11, Unity 2022.3.22f1, Built-in RP. The exporter checks the complete set of observed stage pairs and rejects ambiguous bindings. Legacy export keeps previous namespace and planner behavior for regression and existing projects. Observed-only export continues to reject extra combinations at compile time. If the built-in shader filter is disabled, extremely large Standard metadata can exceed the existing decode budget.

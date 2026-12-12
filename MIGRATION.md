@@ -1,8 +1,10 @@
-# Migrate to ShaderReforge public.5
+# Migrate to ShaderReforge public.7
+
+For public.5 or public.6, import public.7 over Assets/ShaderReforge. Back up local edits to the tool first. Existing recovered assets stay where they are.
 
 1. Close Unity and back up the project.
 2. Move the old standalone folder and its adjacent .meta together to a backup outside Assets and Packages. Use `Assets/FACSShaderDecompiler` for FACS Shader Decompiler public.3 or `Assets/UnityShaderDecompiler` for Unity Shader Decompiler public.4. Back up any personal files or edits inside the old product folder before importing.
-3. Open Unity, wait for the Editor to finish refreshing the previous installation, import public.5 and open **Tools → ShaderReforge**. The package uses the same asset GUIDs for the existing standalone files and folders.
+3. Open Unity, wait for the Editor to finish refreshing the previous installation, import public.7 and open **Tools → ShaderReforge**. The package uses the same asset GUIDs for the existing standalone files and folders.
 4. In **Python and export options**, verify the interpreter and external backend. On first open ShaderReforge reads the most recent available standalone preferences.
 
 For the integrated public.2 FACS Shader Decompiler, use its installation manifest to identify the decompiler files. The public.2 installation manifest is at `FACS_ShaderDecompiler_Install/manifest.json`. Back up only the four decompiler-owned Editor scripts listed there and their .meta files: `FACSShaderDecompilerWindow.cs`, `FACSLongEnumDrawer.cs`, `FACSShaderValidation.cs` and `FACSShaderVariantValidation.cs`. Leave original FACS Utilities files and any pre-existing files in their package.

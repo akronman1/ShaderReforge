@@ -9,6 +9,7 @@ MAX_BLOCK = 256 * 1024**2
 MAX_TREE_NODES = 200_000
 MAX_OBJECTS = 500_000
 MAX_VALUE_DEPTH = 96
+MAX_SHADER_NAME_SCAN = 5_000_000  # bounded visits, no materialized metadata
 
 class DecodeBudget:
     """Conservative per-object quotas for work, Python values and payload copies."""
@@ -337,14 +338,15 @@ class SerializedFile:
         rr=Reader(Span(self.data,offset,size),self.endian)
         return object_name(rr,tr,cl)
 
-def object_name(rr,tr,cl):
-    budget=[100000]
+def object_name(rr,tr,cl,*,max_steps=100000,strict=False):
+    budget=[max_steps]
 
     def read_name(node):
         prefix=rr.data[rr.pos:rr.pos+4]
         if len(prefix)!=4:raise ValueError('truncated name')
         length=struct.unpack(rr.endian+'I',prefix)[0]
         if length<=4096:return value(rr,node)
+        if strict:raise ValueError('shader name too long for prefilter')
         skip_value(rr,node,budget)
         return ''
 
@@ -366,7 +368,13 @@ def object_name(rr,tr,cl):
     except (ValueError,IndexError):
         return ''
 
-def native_objects(path):
+class NameFilteredShader:
+    """An excluded shader identified by a bounded name scan, not a decoded object."""
+    def __init__(self,name,reason):
+        self.name,self.reason=name,reason
+
+
+def native_objects(path, *, shader_filter=None):
     with input_files(path,diagnostics=True) as (_,files):
         for filename,flag,data in files:
             if not flag&4:continue
@@ -374,9 +382,17 @@ def native_objects(path):
             except ValueError as ex:
                 yield filename,0,0,'',None,None,str(ex)
                 continue
-            for pid,(_,_,cl,_) in index.objects.items():
+            for pid,(offset,size,cl,tr) in index.objects.items():
                 if cl not in (21,48):continue
                 try:
+                    if cl==48 and shader_filter is not None and tr is not None and size<=MAX_BLOCK:
+                        # Name-only scans never materialize the huge shader variant tree.
+                        rr=Reader(Span(index.data,offset,size),index.endian)
+                        name=object_name(rr,tr,cl,max_steps=min(MAX_SHADER_NAME_SCAN,max(100000,size)),strict=True)
+                        reason=shader_filter(name) if name else None
+                        if reason:
+                            yield filename,pid,cl,index.unity,index.platform,NameFilteredShader(name,reason),None
+                            continue
                     yield filename,pid,cl,index.unity,index.platform,index.read(pid),None
                 except Exception as ex:
                     yield filename,pid,cl,index.unity,index.platform,None,str(ex)

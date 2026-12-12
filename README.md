@@ -1,7 +1,7 @@
 # ShaderReforge
 
 **From bytecode to source.**  
-**0.7.0-preview-public.6** · Unity 2022.3.22f1 · Python 3.10+
+**0.7.0-preview-public.7** · Unity 2022.3.22f1 · Python 3.10+
 
 Open **Tools → ShaderReforge** and choose **Open File**, **Open Folder**, or drop files or folders onto the window. Inputs are detected by header. Expand a container and its serialized files to browse objects, search by name or path ID, and inspect shader GPU formats.
 

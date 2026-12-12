@@ -162,14 +162,120 @@ def native_domain(pa,domain,scopes,allow_partial=False):
     raise VariantError('native shortcut model does not cover exact observed domain')
 
 
-def plan(pa, variants, allow_sparse=False, allow_native=False):
+# ShaderUtil.GetShaderVariantEntriesFiltered, Unity 2022.3.22f1 / D3D11 / Built-in.
+# Each row is one real compiler keyword set for the indicated pragma and skips.
+def _profile(rows):
+    return {frozenset(row.split()) for row in rows.strip().splitlines()}
+
+LIGHTING_PROFILES=(
+    ('FORWARDADD','multi_compile_fwdadd_fullshadows',FWDADD_KEYS,'LIGHTMAP_SHADOW_MIXING SHADOWS_SHADOWMASK'.split(),_profile("""
+DIRECTIONAL
+DIRECTIONAL SHADOWS_SCREEN
+DIRECTIONAL_COOKIE
+DIRECTIONAL_COOKIE SHADOWS_SCREEN
+POINT
+POINT SHADOWS_CUBE
+POINT SHADOWS_CUBE SHADOWS_SOFT
+POINT_COOKIE
+POINT_COOKIE SHADOWS_CUBE
+POINT_COOKIE SHADOWS_CUBE SHADOWS_SOFT
+SHADOWS_DEPTH SHADOWS_SOFT SPOT
+SHADOWS_DEPTH SPOT
+SPOT
+""")),
+    ('FORWARDADD','multi_compile_fwdadd_fullshadows',FWDADD_KEYS,'LIGHTMAP_SHADOW_MIXING SHADOWS_SHADOWMASK SHADOWS_SOFT'.split(),_profile("""
+DIRECTIONAL
+DIRECTIONAL SHADOWS_SCREEN
+DIRECTIONAL_COOKIE
+DIRECTIONAL_COOKIE SHADOWS_SCREEN
+POINT
+POINT SHADOWS_CUBE
+POINT_COOKIE
+POINT_COOKIE SHADOWS_CUBE
+SHADOWS_DEPTH SPOT
+SPOT
+""")),
+    ('FORWARDBASE','multi_compile_fwdbase',FWDBASE_KEYS,'DYNAMICLIGHTMAP_ON SHADOWS_SHADOWMASK'.split(),_profile("""
+DIRECTIONAL
+DIRECTIONAL DIRLIGHTMAP_COMBINED LIGHTMAP_ON
+DIRECTIONAL DIRLIGHTMAP_COMBINED LIGHTMAP_ON LIGHTMAP_SHADOW_MIXING
+DIRECTIONAL DIRLIGHTMAP_COMBINED LIGHTMAP_ON LIGHTMAP_SHADOW_MIXING LIGHTPROBE_SH
+DIRECTIONAL DIRLIGHTMAP_COMBINED LIGHTMAP_ON LIGHTMAP_SHADOW_MIXING LIGHTPROBE_SH SHADOWS_SCREEN
+DIRECTIONAL DIRLIGHTMAP_COMBINED LIGHTMAP_ON LIGHTMAP_SHADOW_MIXING SHADOWS_SCREEN
+DIRECTIONAL DIRLIGHTMAP_COMBINED LIGHTMAP_ON LIGHTPROBE_SH
+DIRECTIONAL DIRLIGHTMAP_COMBINED LIGHTMAP_ON LIGHTPROBE_SH SHADOWS_SCREEN
+DIRECTIONAL DIRLIGHTMAP_COMBINED LIGHTMAP_ON SHADOWS_SCREEN
+DIRECTIONAL LIGHTMAP_ON
+DIRECTIONAL LIGHTMAP_ON LIGHTMAP_SHADOW_MIXING
+DIRECTIONAL LIGHTMAP_ON LIGHTMAP_SHADOW_MIXING LIGHTPROBE_SH
+DIRECTIONAL LIGHTMAP_ON LIGHTMAP_SHADOW_MIXING LIGHTPROBE_SH SHADOWS_SCREEN
+DIRECTIONAL LIGHTMAP_ON LIGHTMAP_SHADOW_MIXING SHADOWS_SCREEN
+DIRECTIONAL LIGHTMAP_ON LIGHTPROBE_SH
+DIRECTIONAL LIGHTMAP_ON LIGHTPROBE_SH SHADOWS_SCREEN
+DIRECTIONAL LIGHTMAP_ON SHADOWS_SCREEN
+DIRECTIONAL LIGHTMAP_SHADOW_MIXING LIGHTPROBE_SH SHADOWS_SCREEN
+DIRECTIONAL LIGHTMAP_SHADOW_MIXING LIGHTPROBE_SH SHADOWS_SCREEN VERTEXLIGHT_ON
+DIRECTIONAL LIGHTMAP_SHADOW_MIXING SHADOWS_SCREEN VERTEXLIGHT_ON
+DIRECTIONAL LIGHTPROBE_SH
+DIRECTIONAL LIGHTPROBE_SH SHADOWS_SCREEN
+DIRECTIONAL LIGHTPROBE_SH SHADOWS_SCREEN VERTEXLIGHT_ON
+DIRECTIONAL LIGHTPROBE_SH VERTEXLIGHT_ON
+DIRECTIONAL SHADOWS_SCREEN
+DIRECTIONAL SHADOWS_SCREEN VERTEXLIGHT_ON
+DIRECTIONAL VERTEXLIGHT_ON
+""")),
+    ('FORWARDBASE','multi_compile_fwdbasealpha',(FWDBASE_KEYS-{'SHADOWS_SCREEN','SHADOWS_SHADOWMASK'}),'DIRLIGHTMAP_COMBINED DYNAMICLIGHTMAP_ON LIGHTMAP_SHADOW_MIXING'.split(),_profile("""
+DIRECTIONAL
+DIRECTIONAL LIGHTMAP_ON
+DIRECTIONAL LIGHTMAP_ON LIGHTPROBE_SH
+DIRECTIONAL LIGHTPROBE_SH
+DIRECTIONAL LIGHTPROBE_SH VERTEXLIGHT_ON
+""")),
+    ('FORWARDBASE','multi_compile_fwdbasealpha',(FWDBASE_KEYS-{'SHADOWS_SCREEN','SHADOWS_SHADOWMASK'}),'DIRLIGHTMAP_COMBINED DYNAMICLIGHTMAP_ON LIGHTMAP_ON LIGHTMAP_SHADOW_MIXING'.split(),_profile("""
+DIRECTIONAL
+DIRECTIONAL LIGHTPROBE_SH
+DIRECTIONAL LIGHTPROBE_SH VERTEXLIGHT_ON
+""")),
+)
+
+
+def qualified_lighting_domain(pa, domain, scopes, allow_partial=False):
+    """Use only shortcut/skip combinations enumerated by the target Editor."""
+    tags=pa.get('m_State',{}).get('m_Tags',{}).get('tags',[])
+    if isinstance(tags,dict):tags=list(tags.items())
+    mode=next((str(b).upper() for a,b in ((t.get('first',''),t.get('second','')) if isinstance(t,dict) else t for t in tags) if str(a).upper()=='LIGHTMODE'),'')
+    candidates=[]
+    for light_mode,pragma,universe,skip,profile in LIGHTING_PROFILES:
+        if light_mode!=mode or any(scopes.get(key,'global')!='global' for key in universe&set().union(*domain)):continue
+        projected={key&universe for key in domain}
+        if not projected<=profile or (not allow_partial and projected!=profile):continue
+        rest={key-universe for key in domain}
+        try:
+            fixed,groups=factor_domain(rest,scopes)
+        except VariantError:
+            if not allow_partial:continue
+            try:fixed,groups,_=sparse_groups(rest,scopes,limit=131072,research_default=True)
+            except VariantError:continue
+        descriptor='native:'+pragma+':'+','.join(sorted(skip))
+        groups=[(descriptor,sorted(profile,key=lambda keys:tuple(sorted(keys))))]+groups
+        if math.prod(len(choices) for _,choices in groups)>131072:continue
+        expanded=expanded_domain(fixed,groups)
+        if set(domain)<=expanded and (allow_partial or not expanded-set(domain)):
+            candidates.append((len(expanded),fixed,groups))
+    require(candidates,'no Unity-qualified lighting shortcut covers the domain')
+    _,fixed,groups=min(candidates,key=lambda candidate:candidate[0])
+    return fixed,groups
+
+
+def plan(pa, variants, allow_sparse=False, allow_native=False, *, qualified_shortcuts=False):
     domain=paired_domain(variants,allow_native)
     scopes=scopes_from_pass(pa,variants)
     try:fixed,groups=factor_domain(domain,scopes)
     except VariantError as ex:
         if not str(ex).startswith("sparse keyword domain"):raise
         if allow_native:
-            try:fixed,groups=native_domain(pa,domain,scopes,allow_partial=allow_sparse)
+            lighting=qualified_lighting_domain if qualified_shortcuts else native_domain
+            try:fixed,groups=lighting(pa,domain,scopes,allow_partial=allow_sparse)
             except VariantError:
                 if not allow_sparse:raise ex
                 fixed,groups,_=sparse_groups(domain,scopes,limit=131072,research_default=True)

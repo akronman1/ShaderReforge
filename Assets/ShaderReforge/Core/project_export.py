@@ -73,6 +73,20 @@ EXPLICIT_BUILTIN={'unity_WorldToLight':'float4x4','unity_Projector':'float4x4','
                   'unity_NHxRoughness':'Texture2D<float4>','samplerunity_NHxRoughness':'SamplerState'}
 BUILTIN.update(EXPLICIT_BUILTIN)
 BUILTIN['unity_LODFade']='float4'
+# UnityCG/UnityShaderVariables supply these engine-owned globals.
+BUILTIN.update({'unity_Lightmap_HDR':'float4','unity_ShadowColor':'float4'})
+META_BOOL_OFFSETS={'unity_MetaVertexControl':0,'unity_MetaFragmentControl':16}
+META_SCALARS={'unity_OneOverOutputBoost','unity_MaxOutputValue','unity_UseLinearSpace'}
+META_BUILTINS=set(META_BOOL_OFFSETS)|META_SCALARS
+BUILTIN.update({n:'bool4' for n in META_BOOL_OFFSETS})
+BUILTIN.update({n:'float' for n in META_SCALARS})
+
+def supported_bool_layout(cb,p):
+    name=cb['resolved_name'];off=p['m_Index'];dim=p['m_Dim'];n=p['resolved_name']
+    if p['m_ArraySize']!=0 or off<0 or off%4 or not 1<=dim<=4 or off+4*dim>cb['m_Size'] or off%16+4*dim>16:return False
+    if name=='$Globals':return dim==1 and n not in META_BOOL_OFFSETS
+    return name=='UnityMetaPass' and cb['m_Size']==48 and n in META_BOOL_OFFSETS and off==META_BOOL_OFFSETS[n] and dim==4
+
 PROBE_LAYOUT={'unity_ProbeVolumeParams':(0,'float4'),
               'unity_ProbeVolumeWorldToObject':(16,'float4x4'),
               'unity_ProbeVolumeSizeInv':(80,'float3'), 'unity_ProbeVolumeMin':(96,'float3')}
@@ -98,6 +112,7 @@ ALIASES={'unity_MatrixVP':'UNITY_MATRIX_VP','unity_MatrixV':'UNITY_MATRIX_V','gl
 
 def grouped_declarations(decls,layouts,used_builtins=()):
     groups={};lines=[]
+    if META_BUILTINS.intersection(used_builtins):lines.append('#include "UnityMetaPass.cginc"')
     if PROBE_DECLS.intersection(used_builtins):lines.extend(PROBE_INCLUDE)
     if 'unity_StereoEyeIndex' in used_builtins:
         lines.extend(['#if defined(USING_STEREO_MATRICES)', '#error FACS only qualifies legacy per-frame stereo eye index', '#endif'])
@@ -209,12 +224,12 @@ def verify_bool_reads(ir, bindings):
     for cb in bindings.get('m_ConstantBuffers',[]):
         members=[p for p in cb.get('m_VectorParams',[]) if p.get('m_Type')==2]
         if not members:continue
-        need(cb['resolved_name']=='$Globals','unsupported bool buffer')
+        need(cb['resolved_name'] in ('$Globals','UnityMetaPass'),'unsupported bool buffer')
         indices=[b['m_Index'] for b in bindings.get('m_ConstantBufferBindings',[]) if b['resolved_name']==cb['resolved_name']]
         need(len(indices)==1,'unresolved bool buffer')
         for p in members:
-            off=p['m_Index'];need(p['m_Dim']==1 and p['m_ArraySize']==0 and 0<=off<cb['m_Size'] and off%4==0,'unsupported bool layout')
-            lanes.setdefault((indices[0],off//16),set()).add('xyzw'[(off%16)//4])
+            off=p['m_Index'];need(supported_bool_layout(cb,p),'unsupported bool layout')
+            lanes.setdefault((indices[0],off//16),set()).update('xyzw'[(off%16)//4:(off%16)//4+p['m_Dim']])
     if not lanes:return False
     def touches(o):
         idx=o['indices']
@@ -315,7 +330,13 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
             for i in range(4):
                 k=off//16+i;need(k not in slots,'overlapping matrix');slots[k]=[f'transpose({n})[{i}].{c}' for c in 'xyzw']
         for p in cb.get('m_VectorParams',[]):
-            n=identifier(p['resolved_name']);off=p['m_Index'];dim=p['m_Dim'];typ={0:'float',1:'int',2:'bool'}.get(p['m_Type']);count=p['m_ArraySize'];need((typ in ('float','int') or (typ=='bool' and bool_verified and name=='$Globals' and dim==1 and count==0)) and 1<=dim<=4 and off>=0 and off%4==0 and off%16+dim*4<=16 and 0<=count<=4096,'unsupported vector '+n)
+            n=identifier(p['resolved_name']);off=p['m_Index'];dim=p['m_Dim'];typ={0:'float',1:'int',2:'bool'}.get(p['m_Type']);count=p['m_ArraySize'];need((typ in ('float','int') or (typ=='bool' and bool_verified and supported_bool_layout(cb,p))) and 1<=dim<=4 and off>=0 and off%4==0 and off%16+dim*4<=16 and 0<=count<=4096,'unsupported vector '+n)
+            if n=='unity_Lightmap_HDR':
+                need((name,off,typ,dim,count)==('$Globals',0,'float',4,0),'unsupported lightmap HDR layout')
+            if n=='unity_ShadowColor':
+                need((name,cb.get('m_Size'),off,typ,dim,count) in (('UnityPerFrame',96,80,'float',4,0),('UnityPerFrame',368,352,'float',4,0)),'unsupported shadow color layout')
+            if n in META_SCALARS:
+                need(name=='$Globals' and (typ,dim,count)==('float',1,0),'unsupported Unity meta scalar layout')
             if n in POINT_SHADOW_OFFSETS:
                 need((name,cb.get('m_Size'),off,typ,dim,count)==('UnityLighting',768,POINT_SHADOW_OFFSETS[n],'float',4,0),'unsupported point-shadow UnityLighting layout')
             if n=='unity_LODFade':
@@ -332,7 +353,7 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
             for j in range(count or 1):
                 slot=slots.setdefault(off//16+j,[None]*4)
                 for i in range(dim):
-                    k=(off%16)//4+i;need(slot[k] is None,'overlapping vector');slot[k]=('('+n+' ? 1u : 0u)' if typ=='bool' else n+(f'[{j}]' if count else '')+('.'+'xyzw'[i] if dim>1 else ''))
+                    k=(off%16)//4+i;need(slot[k] is None,'overlapping vector');slot[k]=('('+n+('.'+'xyzw'[i] if dim>1 else '')+' ? 1u : 0u)' if typ=='bool' else n+(f'[{j}]' if count else '')+('.'+'xyzw'[i] if dim>1 else ''))
     for b in bindings.get('m_ConstantBufferBindings',[]):
         i=b['m_Index'];n=b['resolved_name'];need(n in buffers and i not in names,'unresolved/duplicate constant buffer '+str(n));names[i]=buffers[n];bound_arrays[i]=array_ranges[n]
         if n in instancing_buffers:bound_instancing.add(i)
@@ -570,7 +591,57 @@ def empty_stage_source(root,report,stages):
     return src,flags
 
 
-def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_sparse=False,sparse_records=None,diagnostic=None,allow_native=False,native_records=None,allow_unresolved_sampler=False,sampler_calibration=None,*, scoped_selection=None,export_name=None):
+def emit_variant_blocks(blocks,dynamic,fog_aliases,sections=None):
+    """Share *exact emitted text*, never just DXBC hashes. The original
+    keyword dispatch remains authoritative, including its missing-state error.
+    Section order is unchanged, so includes, undefines and resource layouts
+    retain their original per-variant preprocessing context. Unsupported
+    shapes or non-beneficial factoring retain the old emitter verbatim.
+    """
+    legacy=[]
+    for bi,(keywords,block) in enumerate(blocks):
+        if len(blocks)>1:legacy.append(('#if ' if bi==0 else '#elif ')+condition(keywords,dynamic,fog_aliases))
+        legacy+=block
+    if len(blocks)>1:legacy+=['#else','#error FACS unexpected keyword combination','#endif']
+    if len(blocks)<2 or sections is None or len(sections)!=len(blocks):return legacy
+    # Each row has its unique validation marker, declarations, prelude,
+    # vertex and fragment source. Never combine or reorder stage bodies.
+    if any(len(row)!=5 or list(sum(row,()))!=block for row,(_,block) in zip(sections,blocks)):return legacy
+    prefix='SHADERREFORGE_INTERNAL_VARIANT_'
+    if any(prefix in k for keywords,_ in blocks for k in keywords) or any(prefix in str(v) for v in fog_aliases.values()) or any(prefix in line for line in legacy):return legacy
+    # Source-location and counter macros are not safe to move between lines.
+    if any(re.search(r'\b__(?:LINE|FILE|COUNTER|INCLUDE_LEVEL)__\b',line) for line in legacy):return legacy
+    active=prefix+'ACTIVE'
+    tables=[];indices=[]
+    for column in range(1,5):
+        # Python tuple equality checks the complete text, not a hash alone.
+        lookup={};table=[];ids=[]
+        for row in sections:
+            part=row[column]
+            if part not in lookup:lookup[part]=len(table);table.append(part)
+            ids.append(lookup[part])
+        tables.append(table);indices.append(ids)
+    macros=[prefix+str(i) for i in range(len(tables))]
+    result=[]
+    # Clear internal macros even if a compiler invocation defined them.
+    for macro in [active,*macros]:result.append('#undef '+macro)
+    for bi,((keywords,_),row) in enumerate(zip(blocks,sections)):
+        result.append(('#if ' if bi==0 else '#elif ')+condition(keywords,dynamic,fog_aliases))
+        result.extend(row[0]);result.append('#define '+active+' 1')
+        for i,table in enumerate(tables):
+            if len(table)>1:result.append('#define '+macros[i]+' '+str(indices[i][bi]))
+    result+=['#else','#error FACS unexpected keyword combination','#endif','#if defined('+active+')']
+    for i,table in enumerate(tables):
+        if len(table)==1:result.extend(table[0]);continue
+        for j,part in enumerate(table):
+            result.append(('#if ' if j==0 else '#elif ')+macros[i]+' == '+str(j));result.extend(part)
+        result+=['#else','#error ShaderReforge internal variant selector mismatch','#endif']
+    result.append('#endif')
+    for macro in [active,*macros]:result.append('#undef '+macro)
+    return result if sum(len(x)+1 for x in result)<sum(len(x)+1 for x in legacy) else legacy
+
+
+def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_sparse=False,sparse_records=None,diagnostic=None,allow_native=False,native_records=None,allow_unresolved_sampler=False,sampler_calibration=None,*, scoped_selection=None,export_name=None,qualified_shortcuts=False):
     need(sampler_calibration is None or (allow_native and native_records is not None),"sampler calibration requires research qualification record")
     need(not allow_unresolved_sampler or (allow_native and allow_sparse and native_records is not None),"unresolved sampler is non-installable audit only")
     def context(**fields):
@@ -618,11 +689,12 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
             need(all(v['stage'] in (('progVertex','progFragment','progHull','progDomain','progGeometry') if tessellation else ('progVertex','progFragment','progGeometry')) for v in variants),'extra GPU stage')
             geometry=any(v['stage']=='progGeometry' for v in variants)
             context(phase="domain",subshader=si,passIndex=pi,stages=sorted({v["stage"] for v in variants}))
-            domain,fixed,groups=plan(pa,variants,allow_sparse,allow_native)
+            domain,fixed,groups=plan(pa,variants,allow_sparse,allow_native,qualified_shortcuts=qualified_shortcuts)
             native_groups=[scope for scope,_ in groups if scope.startswith("native:")]
             if native_groups:
                 need(native_records is not None,"native shortcut requires qualification record")
-                native_records.append({"subshader":si,"passIndex":pi,"model":native_groups,"observedCount":len(domain),"qualification":"UNVERIFIED_TARGET_PRAGMA_EXPANSION"})
+                qualification="UNITY_2022_3_22F1_D3D11_BUILTIN_EDITOR_INVENTORY" if qualified_shortcuts else "UNVERIFIED_TARGET_PRAGMA_EXPANSION"
+                native_records.append({"subshader":si,"passIndex":pi,"model":native_groups,"observedCount":len(domain),"qualification":qualification})
             missing=expanded_domain(fixed,groups)-set(domain) if allow_sparse else set()
             if missing and sparse_records is not None:
                 missing_keys=[sorted(k) for k in sorted(missing,key=lambda x:tuple(sorted(x)))]
@@ -631,7 +703,7 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                     record.update(missingCount=len(missing_keys),missingSha256=hashlib.sha256(json.dumps(missing_keys,separators=(',',':')).encode()).hexdigest(),missingKeywords=missing_keys[:128],missingKeywordsTruncated=True)
                 sparse_records.append(record)
             dynamic=set().union(*domain)-fixed
-            blocks=[];markers={};uses_dither=False;uses_instancing=False;uses_procedural=allow_native and any('PROCEDURAL_INSTANCING_ON' in k for k in domain);instancing_layouts=set();instancing_branch_builtins=[];instancing_evidence=[]
+            blocks=[];sections=[];markers={};uses_dither=False;uses_instancing=False;uses_procedural=allow_native and any('PROCEDURAL_INSTANCING_ON' in k for k in domain);instancing_layouts=set();instancing_branch_builtins=[];instancing_evidence=[]
             has_qualified_fp64=False
             for keywords,stages in sorted(domain.items(),key=lambda x:tuple(sorted(x[0]))):
                 decls={};layouts={};used_builtins=set();code=[]
@@ -726,7 +798,11 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                     if raw_safe and not unsafe:code=['#undef '+n for n in sorted(raw_safe)]+code
                 marker='facs_validation_branch_'+hashlib.sha256((str(si)+':'+str(pi)+':'+','.join(sorted(keywords))).encode()).hexdigest()[:20] if len(domain)>1 else ''
                 markers[keywords]=marker
-                blocks.append((keywords,(['   static const uint '+marker+' = 0u;'] if marker else [])+['   '+line for line in grouped_declarations(decls,layouts,used_builtins)]+code))
+                marker_lines=['   static const uint '+marker+' = 0u;'] if marker else []
+                declaration_lines=['   '+line for line in grouped_declarations(decls,layouts,used_builtins)]
+                blocks.append((keywords,marker_lines+declaration_lines+code))
+                if missing and not geometry and not tessellation and not uses_procedural and len(code)>=2 and all(x.startswith('#undef ') for x in code[:-2]) and all(not x.startswith('#error ') for x in code[-2:]):
+                    sections.append(tuple(map(tuple,(marker_lines,declaration_lines,code[:-2],code[-2:-1],code[-1:]))))
             if 'FACSInstancingPerDraw0Uniform' in instancing_layouts:
                 need(allow_native and instancing_layouts=={'FACSInstancingPerDraw0Uniform'} and native_records is not None,'mixed uniform instancing layout')
                 native_records.append({'subshader':si,'passIndex':pi,'model':['UNIFORM_PERDRAW0'],'qualification':'UNVERIFIED_TARGET_INSTANCING_LAYOUT'})
@@ -781,10 +857,7 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                 # Original DXBC already contains setup arithmetic (or does not
                 # use it). Do not invoke Unity's setup a second time.
                 lines+=['#if defined(UNITY_PROCEDURAL_INSTANCING_ENABLED)','void FACSProceduralSetup() {}','#endif']
-            for bi,(keywords,block) in enumerate(blocks):
-                if len(blocks)>1:lines.append(('#if ' if bi==0 else '#elif ')+condition(keywords,dynamic,fog_aliases))
-                lines+=block
-            if len(blocks)>1:lines+=['#else','#error FACS unexpected keyword combination','#endif']
+            lines+=emit_variant_blocks(blocks,dynamic,fog_aliases,sections)
             lines+=['   ENDHLSL','  }'];passed+=1
         lines+=[' }']
     need(passed,'no executable passes');lines+=[' Fallback '+(quote(fallback) if fallback else 'Off'),'}'];return name,'\n'.join(lines)+'\n'
@@ -922,7 +995,7 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility):
             graph.active.add(key);failure_context={}
             try:
                 plan_rows=[];sparse=[];native=[]
-                n,src=assemble(root,s,r,namespace,lambda ref,kind:graph.resolve(key,ref,kind,build),plan_rows,allow_sparse,sparse,failure_context,True,native,sampler_calibration=calibration,export_name=names[key])
+                n,src=assemble(root,s,r,namespace,lambda ref,kind:graph.resolve(key,ref,kind,build),plan_rows,allow_sparse,sparse,failure_context,True,native,sampler_calibration=calibration,export_name=names[key],qualified_shortcuts=not compatibility)
                 (f/'Recovered.shader').write_text(src,encoding='utf-8',newline='\n')
                 (f/'ValidationPlan.json').write_text(json.dumps({'version':1,'shader':n,'sourceSha256':hashlib.sha256(src.encode('utf-8')).hexdigest(),'passes':plan_rows,**({'observedOnly':True} if sparse else {})},indent=2,ensure_ascii=False),encoding='utf-8')
                 item.update(status='OBSERVED_ONLY_CANDIDATE' if sparse else 'DESKTOP_CANDIDATE',shader=n)

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0-preview-public.7
+
+- Applies the bounded name scan before decoding shaders excluded by Decompile All filters. Explicit selection and its dependencies keep the existing object reader and limits.
+- Supports the observed Unity lightmap HDR, shadow color and META layouts. Boolean reads retain the verified opcode and lane checks.
+- Uses measured Built-in D3D11 keyword profiles for eligible ForwardBase and ForwardAdd passes. Missing combinations in observed-only exports remain explicit errors.
+- Shares identical HLSL sections while retaining exact per-keyword dispatch and validation markers.
+- Includes the public.6 Editor fixes for invalid selection paths, interpreter launch errors and asynchronous IMGUI layout.
+
 ## 0.7.0-preview-public.6
 
 - Restored independent, persistent Editor toggles to exclude known Unity built-in shader names and Hidden/PostProcessing shaders from Decompile All. Both default to enabled. Explicit selections and their dependencies retain the previous behavior.
