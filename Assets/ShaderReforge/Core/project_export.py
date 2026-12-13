@@ -110,7 +110,7 @@ def declaration(name,typ):
 
 ALIASES={'unity_MatrixVP':'UNITY_MATRIX_VP','unity_MatrixV':'UNITY_MATRIX_V','glstate_matrix_projection':'UNITY_MATRIX_P'}
 
-def grouped_declarations(decls,layouts,used_builtins=()):
+def grouped_declarations(decls,layouts,used_builtins=(),custom_instancing=None,inline_slots=None):
     groups={};lines=[]
     if META_BUILTINS.intersection(used_builtins):lines.append('#include "UnityMetaPass.cginc"')
     if PROBE_DECLS.intersection(used_builtins):lines.extend(PROBE_INCLUDE)
@@ -132,15 +132,28 @@ def grouped_declarations(decls,layouts,used_builtins=()):
         lines.append('struct facs_struct'+str(stride)+' { '+' '.join(f'uint w{j};' for j in range(stride//4))+' };')
     for n,typ in sorted(decls.items()):
         cb,off=layouts.get(n,(None,0))
+        if inline_slots and n in inline_slots:
+            slot=inline_slots[n]
+            need(cb is None and typ=='SamplerState' and type(slot) is int and 0<=slot<16,'invalid inline register')
+            lines.append(f'SamplerState {n} : register(s{slot});')
+            continue
         if cb is None:lines.append(declaration(n,typ));continue
         groups.setdefault(cb,[]).append((off,n,typ))
+    for suffix,fields in sorted((custom_instancing or {}).items()):
+        need('UnityInstancing_'+suffix not in groups and suffix not in groups and suffix+'Array' not in decls,'custom instancing buffer collision')
+        need(not any(n in decls or n in BUILTIN for _,n,_ in fields),'custom instancing property collision')
+        lines.extend(['#if !defined(UNITY_INSTANCING_ENABLED) || UNITY_INSTANCED_ARRAY_SIZE != 2', '#error FACS custom instancing layout not qualified', '#endif', 'UNITY_INSTANCING_BUFFER_START('+suffix+')'])
+        lines.extend('    UNITY_DEFINE_INSTANCED_PROP('+typ+', '+n+')' for _,n,typ in fields)
+        lines.append('UNITY_INSTANCING_BUFFER_END('+suffix+')')
     for cb,items in sorted(groups.items()):
         need(cb not in decls and cb not in BUILTIN,'buffer name conflicts with variable '+cb)
         lines.append('cbuffer '+cb+' {');end=0
         for off,n,typ in sorted(items):
             m=re.fullmatch(r'(?:float|int)([1-4])?(?:\[(\d+)\])?',typ)
-            need(typ=='float4x4' or m is not None,'unsupported grouped constant type '+typ)
-            size=64 if typ=='float4x4' else 16*int(m[2]) if m[2] else 4*int(m[1] or 1)
+            matrix_array=re.fullmatch(r'float4x4\[(\d+)\]',typ)
+            if matrix_array:need(off%16==0 and 1<=int(matrix_array[1])<=1024,'invalid grouped matrix array')
+            need(typ=='float4x4' or m is not None or matrix_array is not None,'unsupported grouped constant type '+typ)
+            size=64*int(matrix_array[1]) if matrix_array else 64 if typ=='float4x4' else 16*int(m[2]) if m[2] else 4*int(m[1] or 1)
             need(off>=end and off+size<=65536,'conflicting/oversized merged buffer '+cb);end=off+size
             lines.append('    '+declaration(n,typ)[:-1]+f' : packoffset(c{off//16}'+('.'+'xyzw'[(off%16)//4] if off%16 else '')+');')
         lines.append('};')
@@ -183,6 +196,55 @@ def instancing_layout(cb):
     need(st.get('resolved_name')=='unity_Builtins0Array' and st.get('m_Index')==0 and st.get('m_StructSize')==128 and st.get('m_ArraySize')==2 and cb.get('m_Size')==256 and not st.get('m_VectorMembers') and len(members)==2,'unsupported Unity PerDraw0 layout')
     expected={n:i*64 for i,n in enumerate(INSTANCING_FIELDS)}
     need({m.get('resolved_name'):m.get('m_Index') for m in members}==expected and all(m.get('m_Type')==0 and m.get('m_RowCount')==4 and m.get('m_ArraySize')==0 for m in members),'unsupported Unity PerDraw0 members')
+
+def custom_vector_fields(rows, stride):
+    # Only ordinary contiguous 32-bit HLSL scalar/vector packing is supported.
+    # Gaps, implicit padding inside a register, matrices and arrays fail closed.
+    need(type(stride) is int and 16<=stride<=32768 and stride%16==0 and rows,'unsupported custom instancing stride')
+    end=0;fields=[];names=set()
+    for p in sorted(rows,key=lambda x:x['m_Index']):
+        n=identifier(p['resolved_name']);dim=p['m_Dim'];typ={0:'float',1:'int'}.get(p['m_Type']);off=p['m_Index']
+        need(n not in names and n not in BUILTIN and not n.startswith(('Unity','unity_','UNITY_','glstate_','facs_','FACS')) and typ and type(dim) is int and 1<=dim<=4 and p['m_ArraySize']==0,'unsupported custom instancing member')
+        if end%16+dim*4>16:end=(end+15)//16*16
+        need(off==end,'custom instancing packing mismatch');end+=dim*4;names.add(n);fields.append((off,n,typ+(str(dim) if dim>1 else '')))
+    need((end+15)//16*16==stride,'custom instancing stride mismatch')
+    return tuple(fields)
+
+def custom_instance_layout(cb):
+    name=cb['resolved_name'];prefix='UnityInstancing_';need(name.startswith(prefix),'structured constant buffer')
+    suffix=identifier(name[len(prefix):]);need(suffix not in ('PerDraw0','PerDraw1','PerDraw2','PerDraw3') and not suffix.startswith(('Unity','unity_','UNITY_','glstate_','FACS','facs_')),'unsupported custom instancing buffer')
+    sts=cb.get('m_StructParams',[]);need(len(sts)==1 and not cb.get('m_VectorParams') and not cb.get('m_MatrixParams'),'unsupported custom instancing structure')
+    st=sts[0];stride=st['m_StructSize'];need(st['resolved_name']==suffix+'Array' and st['m_Index']==0 and st['m_ArraySize']==2 and cb['m_Size']==2*stride and not st.get('m_MatrixMembers'),'unsupported custom instancing array')
+    return suffix,stride,custom_vector_fields(st.get('m_VectorMembers',[]),stride)
+
+def paired_custom_layouts(vv):
+    candidates={}; ordinary={}; inconsistent=set()
+    for v in vv:
+        if v.get('modern_qualification')!='UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH':continue
+        for cb in v['bindings'].get('m_ConstantBuffers',[]):
+            n=cb['resolved_name'];inst='INSTANCING_ON' in v.get('keywords_from_pass',[])
+            if n.startswith('UnityInstancing_') and n not in ('UnityInstancing_PerDraw0','UnityInstancing_PerDraw1','UnityInstancing_PerDraw2','UnityInstancing_PerDraw3'):
+                suffix=n[len('UnityInstancing_'):]
+                try:
+                    if not inst:raise ValueError('missing instancing keyword')
+                    _,stride,fields=custom_instance_layout(cb)
+                    candidates.setdefault(suffix,set()).add((stride,fields))
+                except (ValueError,KeyError,TypeError):inconsistent.add(suffix)
+            elif not cb.get('m_StructParams') and not cb.get('m_MatrixParams') and cb.get('m_VectorParams'):
+                try:
+                    if inst:continue
+                    ordinary.setdefault(n,set()).add((cb['m_Size'],custom_vector_fields(cb['m_VectorParams'],cb['m_Size'])))
+                except (ValueError,KeyError,TypeError):inconsistent.add(n)
+    return {n:next(iter(rows)) for n,rows in candidates.items() if n not in inconsistent and len(rows)==1 and ordinary.get(n)==rows}
+
+def custom_register(fields,stride,array,index,reg):
+    # Keep the original DXBC register address, including base instance arithmetic.
+    lanes=['0u']*4
+    for off,n,typ in fields:
+        if off//16!=reg:continue
+        dim=int(typ[-1]) if typ[-1].isdigit() else 1
+        for j in range(dim):lanes[(off%16)//4+j]='asuint('+array+'['+index+'].'+n+('.'+'xyzw'[j] if dim>1 else '')+')'
+    return 'uint4('+', '.join(lanes)+')'
 
 def uniform_instancing_layout(cb):
     structs=cb.get('m_StructParams',[])
@@ -257,9 +319,14 @@ def verify_bool_reads(ir, bindings):
             need(not o['modifier'] and ((name in ('if','breakc','continuec','retc','discard') and j==0) or (name=='movc' and j==1) or zero_test),'nonboolean use of bool constant')
     return True
 
-def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_verified=False,allow_uniform=False,allow_procedural=False,inline_samplers=None,allow_dither=False):
+def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_verified=False,allow_uniform=False,allow_procedural=False,inline_samplers=None,allow_dither=False,modern_matrix_layouts=(),custom_layouts=None,custom_instancing=None):
     src=lower_terminal_switches(src)
     bindings=variant['bindings']; buffers={}; names={}; array_ranges={}; bound_arrays={}; helpers={}; instancing_buffers=set(); bound_instancing=set(); uniform_buffers=set();bound_uniform=set(); lightmap_buffers=set(); bound_lightmap=set(); sh_buffers=set(); bound_sh=set()
+    custom_buffers={};bound_custom={}
+    # FXC folds addresses in untaken branches when dispatching a raw CB
+    # index across separately declared global arrays. Bound only the local
+    # subscript inside its exact range. The register address stays unchanged.
+    split_globals=set()
     instancing=INSTANCING_KEY in variant.get('keywords_from_pass',[]) and not any(k in variant.get('keywords_from_pass',[]) for k in ('PROCEDURAL_INSTANCING_ON','DOTS_INSTANCING_ON','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON','UNITY_SINGLE_PASS_STEREO'))
     procedural=allow_procedural and 'PROCEDURAL_INSTANCING_ON' in variant.get('keywords_from_pass',[]) and not any(k in variant.get('keywords_from_pass',[]) for k in ('INSTANCING_ON','DOTS_INSTANCING_ON','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON','UNITY_SINGLE_PASS_STEREO'))
     def declare(name,typ,cb=None,off=0):
@@ -296,6 +363,13 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
                 uniform_instancing_layout(cb);uniform_buffers.add(name)
                 if used_builtins is not None:used_builtins.add('FACSInstancingPerDraw0Uniform')
                 continue
+            if name!='UnityInstancing_PerDraw0' and variant.get('modern_qualification')=='UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH' and custom_layouts and custom_instancing is not None:
+                suffix,stride,fields=custom_instance_layout(cb)
+                need(custom_layouts.get(suffix)==(stride,fields),'custom instancing layout lacks matching ordinary buffer')
+                need(suffix not in custom_instancing or custom_instancing[suffix]==fields,'conflicting custom instancing layout')
+                custom_instancing[suffix]=fields;custom_buffers[name]=(suffix,stride,fields)
+                if used_builtins is not None:used_builtins.add('FACSCustomInstancing')
+                continue
             instancing_layout(cb);instancing_buffers.add(name)
             if used_builtins is not None:used_builtins.add('FACSInstancingPerDraw0')
             continue
@@ -315,7 +389,13 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
             need(cb.get('m_Size')==112,'unsupported UnityProbeVolume size')
             seen={p['resolved_name']:p['m_Index'] for p in cb.get('m_MatrixParams',[])+cb.get('m_VectorParams',[])}
             need(all(n in PROBE_LAYOUT and PROBE_LAYOUT[n][0]==off for n,off in seen.items()),'unsupported UnityProbeVolume layout')
-        if layouts is not None and cb.get('m_Size',0)>=32768 and name!='$Globals' and not name.startswith(('Unity','unity_','glstate_','UNITY_')):
+        modern=variant.get('modern_qualification')=='UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH'
+        user_buffer=name!='$Globals' and not name.startswith(('Unity','unity_','glstate_','UNITY_'))
+        modern_matrix_buffer=modern and user_buffer and ((name,cb.get('m_Size')) in modern_matrix_layouts or any(p.get('m_ArraySize',0)>0 for p in cb.get('m_MatrixParams',[])))
+        matched_custom_plain=modern and custom_layouts and name in custom_layouts
+        if matched_custom_plain:
+            need(not cb.get('m_StructParams') and not cb.get('m_MatrixParams') and custom_layouts[name]==(cb['m_Size'],custom_vector_fields(cb.get('m_VectorParams',[]),cb['m_Size'])),'custom instancing ordinary layout mismatch')
+        if layouts is not None and (cb.get('m_Size',0)>=32768 or modern_matrix_buffer or matched_custom_plain) and user_buffer:
             group=identifier(name);need(cb['m_Size']<=65536,'oversized source constant buffer')
             need(all(p['resolved_name'] not in BUILTIN for p in cb.get('m_VectorParams',[])+cb.get('m_MatrixParams',[])),'mixed built-in named buffer')
         for p in cb.get('m_MatrixParams',[]):
@@ -324,6 +404,12 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
                 need((name,cb.get('m_Size'),off,p['m_Type'],p['m_RowCount'],p['m_ArraySize'])==('UnityShadows',416,128,0,4,4),'unsupported UnityShadows matrix array layout')
                 declare(n,'float4x4[4]');arrays.append((off//16,16,n,0))
                 for i in range(16):
+                    k=off//16+i;need(k not in slots,'overlapping matrix array');slots[k]=[f'transpose({n}[{i//4}])[{i%4}].{c}' for c in 'xyzw']
+                continue
+            if modern and p['m_ArraySize'] and (name=='$Globals' or group==name) and n not in BUILTIN and not n.startswith(('Unity','unity_','glstate_','UNITY_')):
+                count=p['m_ArraySize'];need(p['m_Type']==0 and p['m_RowCount']==4 and 1<=count<=1024 and off>=0 and off%16==0 and off+64*count<=cb['m_Size']<=65536,'unqualified modern matrix array layout')
+                declare(n,f'float4x4[{count}]',group,off);arrays.append((off//16,4*count,n,0))
+                for i in range(4*count):
                     k=off//16+i;need(k not in slots,'overlapping matrix array');slots[k]=[f'transpose({n}[{i//4}])[{i%4}].{c}' for c in 'xyzw']
                 continue
             need(p['m_Type']==0 and p['m_RowCount']==4 and not p['m_ArraySize'] and off%16==0,'unsupported matrix '+str(n));declare(n,'float4x4',group,off);need(group is None or off+64<=cb['m_Size'],'matrix outside source constant buffer')
@@ -356,12 +442,18 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
                     k=(off%16)//4+i;need(slot[k] is None,'overlapping vector');slot[k]=('('+n+('.'+'xyzw'[i] if dim>1 else '')+' ? 1u : 0u)' if typ=='bool' else n+(f'[{j}]' if count else '')+('.'+'xyzw'[i] if dim>1 else ''))
     for b in bindings.get('m_ConstantBufferBindings',[]):
         i=b['m_Index'];n=b['resolved_name'];need(n in buffers and i not in names,'unresolved/duplicate constant buffer '+str(n));names[i]=buffers[n];bound_arrays[i]=array_ranges[n]
+        if n=='$Globals' and variant.get('modern_qualification')=='UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH':
+            split_globals.add(i)
         if n in instancing_buffers:bound_instancing.add(i)
         if n in uniform_buffers:bound_uniform.add(i)
         if n in lightmap_buffers:bound_lightmap.add(i)
         if n in sh_buffers:bound_sh.add(i)
+        if n in custom_buffers:bound_custom[i]=custom_buffers[n]
     def reg(m):
         i,j=map(int,m.groups())
+        if i in bound_custom:
+            suffix,stride,fields=bound_custom[i];regs=stride//16;need(0<=j<regs*2,'custom instancing static index out of bounds')
+            return custom_register(fields,stride,suffix+'Array',str(j//regs)+'u',j%regs)
         if i in bound_sh:
             need(0<=j<14,'Unity PerDraw2 SH static index out of bounds')
             return f'asuint(float4(unity_Builtins2Array[{j//7}u].{SH_INSTANCING_FIELDS[j%7]}))'
@@ -378,6 +470,13 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
     # the existing static register padding policy. Runtime equivalence untested.
     def dynamic(m):
         i,base=int(m[1]),int(m[2]);expr=m[3]
+        if i in bound_custom:
+            suffix,stride,fields=bound_custom[i];regs=stride//16;need(0<=base<regs*2,'custom instancing dynamic base out of bounds')
+            if i not in helpers:
+                h=[f'uint4 {prefix}ReadCB{i}(uint index) {{',f'    uint instanceIndex = index / {regs}u;',f'    uint field = index % {regs}u;']
+                for j in range(regs):h.append(f'    if (field == {j}u) return '+custom_register(fields,stride,suffix+'Array','instanceIndex',j)+';')
+                h.extend(['    return uint4(0u,0u,0u,0u);','}']);helpers[i]='\n'.join(h)
+            return f'{prefix}ReadCB{i}({base}u + {expr})'
         if i in bound_sh:
             need(0<=base<14,'Unity PerDraw2 SH dynamic base out of bounds')
             if i not in helpers:
@@ -408,7 +507,9 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
             h=[f'uint4 {prefix}ReadCB{i}(uint index) {{','    uint4 value = uint4(0u,0u,0u,0u);']; covered=set()
             for start,count,n,dim in bound_arrays[i]:
                 h.append(f'    if (index >= {start}u && index < {start+count}u) {{')
-                h.append(f'        uint j = index - {start}u;')
+                local=f'index - {start}u'
+                if i in split_globals:local=f'min({local}, {count-1}u)'
+                h.append(f'        uint j = {local};')
                 if dim==0:
                     h.append('        value = asuint(transpose('+n+'[j / 4u])[j % 4u]);')
                 else:
@@ -501,8 +602,8 @@ def relift_cached(path, expected, research_fp64=False):
     try:return lift(analyze(blob), explicit_gs_init=expected in EXPLICIT_GS_INIT_SHA256,research_fp64=research_fp64)
     except (Unsupported,ValueError,TypeError,IndexError) as ex:raise Blocked('native HLSL unavailable: '+str(ex)) from ex
 
-def candidate_source(root, info, sha, research_fp64=False):
-    if not research_fp64 and sha not in EXPLICIT_GS_INIT_SHA256 and info.get('hlsl_file') and not ({'ftoi','ftou','div','resinfo'} & info.get('opcode_histogram',{}).keys()):
+def candidate_source(root, info, sha, research_fp64=False, *, verify_dxbc=False):
+    if not verify_dxbc and not research_fp64 and sha not in EXPLICIT_GS_INIT_SHA256 and info.get('hlsl_file') and not ({'ftoi','ftou','div','resinfo'} & info.get('opcode_histogram',{}).keys()):
         path=(root/info['hlsl_file']).resolve()
         need(path.is_relative_to(root.resolve()) and path.is_file(),'cached HLSL unavailable')
         return path.read_text(encoding='utf-8')
@@ -563,6 +664,20 @@ def check_geometry_link(root,report,stages,allow_empty=False):
 def empty_stage_ir(path,sha):
     blob=Path(path).read_bytes();need(hashlib.sha256(blob).hexdigest()==sha,'empty stage DXBC hash mismatch')
     return analyze(blob)
+
+def check_projected_link(vertex_ir,fragment_ir):
+    """Check actual DXBC VS/PS interface for inferred research pairs."""
+    from tess_research import sig,check_link
+    need(vertex_ir['profile'].startswith('vs_') and fragment_ir['profile'].startswith('ps_'),'projection stage profile mismatch')
+    a,b=sig(vertex_ir,True),sig(fragment_ir)
+    check_link(a,b,True)
+    table={(v['semantic'].upper(),v['index']):v for v in a}
+    seen=set()
+    for v in b:
+        k=(v['semantic'].upper(),v['index']);need(k not in seen,'duplicate projection consumer semantic');seen.add(k)
+        if k[0] in ('SV_ISFRONTFACE','SV_SAMPLEINDEX','SV_COVERAGE','SV_PRIMITIVEID'):continue
+        need(v['mask'] and table[k]['mask']&v['mask']==v['mask'],'projection incompatible semantic mask '+str(k))
+
 
 def empty_stage_source(root,report,stages):
     """Only original empty signatures / system-only geometry are handled here.
@@ -641,15 +756,25 @@ def emit_variant_blocks(blocks,dynamic,fog_aliases,sections=None):
     return result if sum(len(x)+1 for x in result)<sum(len(x)+1 for x in legacy) else legacy
 
 
-def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_sparse=False,sparse_records=None,diagnostic=None,allow_native=False,native_records=None,allow_unresolved_sampler=False,sampler_calibration=None,*, scoped_selection=None,export_name=None,qualified_shortcuts=False):
+def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_sparse=False,sparse_records=None,diagnostic=None,allow_native=False,native_records=None,allow_unresolved_sampler=False,sampler_calibration=None,*, scoped_selection=None,export_name=None,qualified_shortcuts=False,modern_variants=None):
     need(sampler_calibration is None or (allow_native and native_records is not None),"sampler calibration requires research qualification record")
     need(not allow_unresolved_sampler or (allow_native and allow_sparse and native_records is not None),"unresolved sampler is non-installable audit only")
     def context(**fields):
         if diagnostic is not None:diagnostic.clear();diagnostic.update(fields)
     context(phase="metadata")
-    folder=root/s['folder'];parsed=json.loads((folder/'metadata.json').read_text(encoding='utf-8'))['m_ParsedForm'];vv=repair_variant_keywords(parsed,json.loads((folder/'variants.json').read_text(encoding='utf-8')))
-    need(not s['errors'],'extraction error');
-    need(not any(prog.get('m_PlayerSubPrograms') for sub in parsed.get('m_SubShaders',[]) for pa in sub.get('m_Passes',[]) for prog in pa.values() if isinstance(prog,dict)), 'modern PlayerSubPrograms mapping not qualified');need(not parsed.get('m_Dependencies'),'shader dependencies')
+    folder=root/s['folder'];parsed=json.loads((folder/'metadata.json').read_text(encoding='utf-8'))['m_ParsedForm']
+    is_modern=any(prog.get('m_PlayerSubPrograms') for sub in parsed.get('m_SubShaders',[]) for pa in sub.get('m_Passes',[]) for prog in pa.values() if isinstance(prog,dict))
+    need(not s['errors'],'extraction error')
+    if is_modern:
+        from modern_bindings import QUALIFICATION
+        need(modern_variants is not None and modern_variants and all(v.get('modern_qualification')==QUALIFICATION for v in modern_variants), 'modern PlayerSubPrograms mapping not qualified')
+        vv=repair_variant_keywords(parsed,modern_variants)
+        need(native_records is not None,'modern mapping requires research qualification record')
+        native_records.append({'model':['MODERN_PLAYER_SUBPROGRAMS'],'qualification':QUALIFICATION,'runtimeQualification':'NOT_RUN'})
+    else:vv=repair_variant_keywords(parsed,json.loads((folder/'variants.json').read_text(encoding='utf-8')))
+    matrix_layouts={(cb['resolved_name'],cb['m_Size']) for v in vv for cb in v['bindings'].get('m_ConstantBuffers',[]) if v.get('modern_qualification')=='UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH' and any(p.get('m_ArraySize',0)>0 for p in cb.get('m_MatrixParams',[]))} if is_modern else set()
+    custom_layouts=paired_custom_layouts(vv) if is_modern else {}
+    need(not parsed.get('m_Dependencies'),'shader dependencies')
     if scoped_selection is not None:
         # An independently matched original program tuple, exported as an
         # isolated pass. Never insert an alias into the ordinary shader domain.
@@ -670,7 +795,7 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
     context(phase="properties")
     name=export_name or recovered_names(namespace,report.get('shaders',[])).get(s['folder'],namespace+'/'+s['name']);lines=['// EXPERIMENTAL desktop reconstruction; verify in Unity. Not original source.','Shader '+quote(name),' {',' Properties {']
     for p in parsed['m_PropInfo']['m_Props']:
-        text=prop(p);need(not text.startswith('//'),'unsupported property');lines.append('  '+text)
+        text=prop(p,modern=is_modern);need(not text.startswith('//'),'unsupported property');lines.append('  '+text)
     lines.append(' }');passed=0
     for si,sub in enumerate(parsed['m_SubShaders']):
         lines+=[' SubShader {','  '+tags(sub['m_Tags']),f'  LOD {sub["m_LOD"]}']
@@ -689,7 +814,22 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
             need(all(v['stage'] in (('progVertex','progFragment','progHull','progDomain','progGeometry') if tessellation else ('progVertex','progFragment','progGeometry')) for v in variants),'extra GPU stage')
             geometry=any(v['stage']=='progGeometry' for v in variants)
             context(phase="domain",subshader=si,passIndex=pi,stages=sorted({v["stage"] for v in variants}))
-            domain,fixed,groups=plan(pa,variants,allow_sparse,allow_native,qualified_shortcuts=qualified_shortcuts)
+            projection=[]
+            domain,fixed,groups=plan(pa,variants,allow_sparse,allow_native,qualified_shortcuts=qualified_shortcuts,experimental_local_flags=is_modern,projection_records=projection if is_modern else None)
+            if is_modern and not geometry and not tessellation:
+                def source_ir(v):
+                    sha=v['candidates'][0]['sha256'];path=(root/report['unique_programs'][sha]['file']).resolve()
+                    need(path.is_relative_to(root.resolve()) and path.is_file(),'projection DXBC unavailable')
+                    return empty_stage_ir(str(path),sha)
+                for vs,ps in domain.values():check_projected_link(source_ir(vs),source_ir(ps))
+            if projection:
+                native_records.append({'subshader':si,'passIndex':pi,'model':['INFERRED_STAGE_PAIRING'],**projection[0],'signatureCheck':'PASS'})
+            if is_modern and any(f==1 for v in variants for f in v.get("modern_keyword_flags",{}).values()):
+                native_records.append({"subshader":si,"passIndex":pi,"model":["MODERN_LOCAL_KEYWORD_FLAGS"],"qualification":"UNITY_2022_3_22F1_D3D11_KEYWORD_SPACE"})
+            if is_modern:
+                from variant_export import coupled_keywords
+                linked=coupled_keywords(domain)
+                if linked:native_records.append(dict(subshader=si,passIndex=pi,model=['CO_OCCURRING_KEYWORDS'],groups=linked,qualification='OBSERVED_TOGETHER_ONLY'))
             native_groups=[scope for scope,_ in groups if scope.startswith("native:")]
             if native_groups:
                 need(native_records is not None,"native shortcut requires qualification record")
@@ -706,7 +846,7 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
             blocks=[];sections=[];markers={};uses_dither=False;uses_instancing=False;uses_procedural=allow_native and any('PROCEDURAL_INSTANCING_ON' in k for k in domain);instancing_layouts=set();instancing_branch_builtins=[];instancing_evidence=[]
             has_qualified_fp64=False
             for keywords,stages in sorted(domain.items(),key=lambda x:tuple(sorted(x[0]))):
-                decls={};layouts={};used_builtins=set();code=[]
+                decls={};layouts={};used_builtins=set();code=[];custom_instancing={};inline_slots={}
                 context(phase="stage_link",subshader=si,passIndex=pi,keywords=sorted(keywords),programs=[v["candidates"][0]["sha256"] for v in stages])
                 research_sources={}
                 if tessellation:
@@ -749,7 +889,7 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                         path=(root/info['file']).resolve();need(path.is_relative_to(root.resolve()) and path.is_file(),'bool verification DXBC unavailable');blob=path.read_bytes();need(hashlib.sha256(blob).hexdigest()==sha,'bool verification DXBC hash mismatch');bool_verified=verify_bool_reads(analyze(blob),v['bindings'])
                     if tessellation and v['stage'] in ('progHull','progDomain'):
                         funcs,wrapper=(hull_program(hs) if v['stage']=='progHull' else domain_program(ds))
-                        code.extend(stage_source(src,v,p,decls,layouts,used_builtins,bool_verified) for p,src in funcs);code.append(wrapper);continue
+                        code.extend(stage_source(src,v,p,decls,layouts,used_builtins,bool_verified,modern_matrix_layouts=matrix_layouts) for p,src in funcs);code.append(wrapper);continue
                     fp64=allow_native and sha==QUALIFIED_FP64_SHA256
                     has_qualified_fp64|=fp64
                     inline={};unresolved_inline=[]
@@ -758,17 +898,24 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                         subprograms=pa.get(v['stage'],{}).get('m_SubPrograms',[])
                         # Older saved analyses can omit the serialized program
                         # table and retain only resolved bindings and programs.
-                        sp=subprograms[v['variant']] if subprograms else {}
+                        sp={'m_Samplers':v['bindings'].get('m_Samplers',[])} if 'modern_group' in v else subprograms[v['variant']] if subprograms else {}
                         if sp.get('m_Samplers'):
                             path=(root/info['file']).resolve();need(path.is_relative_to(root.resolve()) and path.is_file(),'sampler DXBC unavailable')
-                            inline=inline_bindings(path,sha,sp['m_Samplers'],v['bindings'],unresolved=unresolved_inline if allow_unresolved_sampler else None,calibration=sampler_calibration if s.get('unity_version')==SOURCE_VERSION else None)
+                            inline=inline_bindings(path,sha,sp['m_Samplers'],v['bindings'],unresolved=unresolved_inline if allow_unresolved_sampler else None,calibration=sampler_calibration if s.get('unity_version')==SOURCE_VERSION else None,modern=is_modern)
                     if fp64 or (inline and not unresolved_inline):
                         need(native_records is not None,'FP64/inline sampler requires qualification record')
                         calibrated=bool(sampler_calibration and inline and any(x['sampler'] in (85,86) and x['bindPoint'] in inline for x in sp.get('m_Samplers',[])))
                         rec={'subshader':si,'passIndex':pi,'model':(['FP64_PRECISE'] if fp64 else [])+(['CALIBRATED_INLINE_SAMPLER' if calibrated else 'RDEF_INLINE_SAMPLER'] if inline and not unresolved_inline else []),'qualification':'UNVERIFIED_TARGET_COMPILER'}
-                        if calibrated:rec['calibrationInputSha256']=sampler_calibration['inputSha256']
+                        if is_modern and inline:
+                            for slot,sampler_name in inline.items():
+                                need(sampler_name in inline_slots or sampler_name not in decls,'inline sampler name collision')
+                                need(sampler_name not in inline_slots or inline_slots[sampler_name]==slot,'inline sampler slot conflict')
+                                inline_slots[sampler_name]=slot
+                            rec.update(model=['UNITY_2022_INLINE_SAMPLER'],qualification='MEASURED_D3D11_WIN64_2022_3_22F1',
+                                       samplers=[dict(x,hlsl=inline[x['bindPoint']]) for x in sp['m_Samplers']])
+                        elif calibrated:rec['calibrationInputSha256']=sampler_calibration['inputSha256']
                         if rec not in native_records:native_records.append(rec)
-                    code.append(stage_source(research_sources[v['stage']] if v['stage'] in research_sources else candidate_source(root,info,sha,fp64),v,prefix,decls,layouts,used_builtins,**({"bool_verified":True} if bool_verified else {}),**({"allow_uniform":True,"allow_procedural":True,"inline_samplers":inline,"allow_dither":allow_sparse} if allow_native else {})))
+                    code.append(stage_source(research_sources[v['stage']] if v['stage'] in research_sources else candidate_source(root,info,sha,fp64,verify_dxbc=is_modern),v,prefix,decls,layouts,used_builtins,modern_matrix_layouts=matrix_layouts,custom_layouts=custom_layouts,custom_instancing=custom_instancing,**({"bool_verified":True} if bool_verified else {}),**({"allow_uniform":True,"allow_procedural":True,"inline_samplers":inline,"allow_dither":allow_sparse} if allow_native else {})))
                     if unresolved_inline:
                         rec={'subshader':si,'passIndex':pi,'stage':v['stage'],'keywords':sorted(keywords),'model':['UNRESOLVED_INLINE_SAMPLER'],'qualification':'BLOCKED_UNRESOLVED_SERIALIZED_STATE','states':unresolved_inline}
                         if rec not in native_records:native_records.append(rec)
@@ -780,7 +927,11 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                     rec={'subshader':si,'passIndex':pi,'model':['LOD_DITHER_TYPED_RESOURCE'],'qualification':'UNVERIFIED_TARGET_INCLUDE_AND_RESOURCE_BINDING'}
                     if rec not in native_records:native_records.append(rec)
                 instancing_layouts.update(used_builtins&{'FACSInstancingPerDraw0','FACSInstancingPerDraw0Uniform'})
-                if used_builtins&{'FACSInstancingPerDraw0Uniform','FACSInstancingPerDraw0','FACSInstancingPerDraw2','FACSInstancingPerDraw2SH','unity_BaseInstanceID','unity_InstanceCount'}:
+                if custom_instancing:
+                    need(is_modern and native_records is not None and INSTANCING_KEY in keywords,'custom instancing research only')
+                    rec={'subshader':si,'passIndex':pi,'model':['CUSTOM_INSTANCING_PAIRED_LAYOUT'],'qualification':'UNVERIFIED_TARGET_INSTANCING_LAYOUT','buffers':sorted(custom_instancing)}
+                    if rec not in native_records:native_records.append(rec)
+                if used_builtins&{'FACSCustomInstancing','FACSInstancingPerDraw0Uniform','FACSInstancingPerDraw0','FACSInstancingPerDraw2','FACSInstancingPerDraw2SH','unity_BaseInstanceID','unity_InstanceCount'}:
                     need(INSTANCING_KEY in keywords or (uses_procedural and 'PROCEDURAL_INSTANCING_ON' in keywords),'instancing buffer outside instancing branch');uses_instancing=True
                 if 'unity_StereoEyeIndex' in used_builtins:
                     need(not (set(keywords)&{INSTANCING_KEY,'PROCEDURAL_INSTANCING_ON','DOTS_INSTANCING_ON','UNITY_SINGLE_PASS_STEREO','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON'}),'legacy stereo index outside desktop/multipass domain')
@@ -799,9 +950,9 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                 marker='facs_validation_branch_'+hashlib.sha256((str(si)+':'+str(pi)+':'+','.join(sorted(keywords))).encode()).hexdigest()[:20] if len(domain)>1 else ''
                 markers[keywords]=marker
                 marker_lines=['   static const uint '+marker+' = 0u;'] if marker else []
-                declaration_lines=['   '+line for line in grouped_declarations(decls,layouts,used_builtins)]
+                declaration_lines=['   '+line for line in grouped_declarations(decls,layouts,used_builtins,custom_instancing,inline_slots)]
                 blocks.append((keywords,marker_lines+declaration_lines+code))
-                if missing and not geometry and not tessellation and not uses_procedural and len(code)>=2 and all(x.startswith('#undef ') for x in code[:-2]) and all(not x.startswith('#error ') for x in code[-2:]):
+                if (missing or is_modern) and not geometry and not tessellation and not uses_procedural and len(code)>=2 and all(x.startswith('#undef ') for x in code[:-2]) and all(not x.startswith('#error ') for x in code[-2:]):
                     sections.append(tuple(map(tuple,(marker_lines,declaration_lines,code[:-2],code[-2:-1],code[-1:]))))
             if 'FACSInstancingPerDraw0Uniform' in instancing_layouts:
                 need(allow_native and instancing_layouts=={'FACSInstancingPerDraw0Uniform'} and native_records is not None,'mixed uniform instancing layout')
@@ -816,7 +967,10 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
             if validation_plan is not None:
                 validation_plan.append({'subshader':si,'passIndex':pi,'passCount':len(sub['m_Passes']),
                     'name':pa['m_State'].get('m_Name',''),
+                    **({'pairing':'INFERRED_SHARED_STAGE_PROJECTION','originalFullPairsVerified':False} if projection else {}),
                     'variants':[{'observed':sorted(k),'keywords':sorted(k&dynamic),'marker':markers[k],
+                                 **({'inferredPair':True} if projection else {}),
+                                 **({'stageKeywords':[sorted(v['keywords_from_pass']) for v in stages]} if is_modern else {}),
                                  **{n:v['candidates'][0]['sha256'] for n,v in zip(('vertexSha256','fragmentSha256','hullSha256','domainSha256','geometrySha256') if tessellation else ('vertexSha256','fragmentSha256','geometrySha256'),stages)}}
                                 for k,stages in sorted(domain.items(),key=lambda x:tuple(sorted(x[0]))) ]})
             # Independently named stage I/O structs link by HLSL semantics.
@@ -884,10 +1038,10 @@ def diagnostic_program(root, report, sha):
     return row
 
 
-def write_shader_metadata(source, destination, item, report, diagnostics):
+def write_shader_metadata(source, destination, item, report, diagnostics,modern_variants=None):
     """Export repaired data and align blocker evidence with the emitted pass inventory."""
     md=json.loads((source/'metadata.json').read_text(encoding='utf-8'))
-    raw=json.loads((source/'variants.json').read_text(encoding='utf-8'))
+    raw=modern_variants if modern_variants is not None else json.loads((source/'variants.json').read_text(encoding='utf-8'))
     try:
         repaired=repair_variant_keywords(md['m_ParsedForm'],raw)
         (destination/'variants.json').write_text(json.dumps(repaired,indent=2,ensure_ascii=False),encoding='utf-8')
@@ -910,20 +1064,22 @@ def write_shader_metadata(source, destination, item, report, diagnostics):
     shutil.copy2(source/'metadata.json',destination/'metadata.json')
 
 
-def export_report(root,project,allow_sparse=False,*, output_parent=None,compatibility=True):
+def export_report(root,project,allow_sparse=False,*, output_parent=None,compatibility=True,experimental_modern=False,modern=False):
     """Keep the original Python API default for existing integrations."""
     project=Path(project).resolve()
+    need(not modern or not compatibility,'modern export requires the standard namespace')
+    need(not experimental_modern or (output_parent is not None and not compatibility),'modern research requires --stage-export and nonlegacy namespace')
     try:
         if output_parent is not None:
-            return _export_report(root,project,allow_sparse,Path(output_parent).resolve(),compatibility)
+            return _export_report(root,project,allow_sparse,Path(output_parent).resolve(),compatibility,experimental_modern or modern)
         need((project/'Assets').is_dir() and (project/'ProjectSettings/ProjectVersion.txt').is_file(),'not a Unity project')
         with publish_lock(project):
-            return _export_report(root,project,allow_sparse,None,compatibility)
+            return _export_report(root,project,allow_sparse,None,compatibility,modern)
     except ExportConflict as ex:
         raise Blocked(str(ex)) from ex
 
 
-def _export_report(root,project,allow_sparse,output_parent,compatibility):
+def _export_report(root,project,allow_sparse,output_parent,compatibility,experimental_modern=False):
     root=Path(root).resolve();project=Path(project).resolve();need((project/'Assets').is_dir() and (project/'ProjectSettings/ProjectVersion.txt').is_file(),'not a Unity project')
     r=json.loads((root/'report.json').read_text(encoding='utf-8'));need(r['status'] in ('EXTRACTED','PARTIAL'),'analysis did not finish')
     calibration=installed_calibration() if any(s.get('unity_version')==SOURCE_VERSION for s in r['shaders']) else None
@@ -973,7 +1129,7 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility):
     if output_parent is not None:parent.mkdir(parents=True,exist_ok=True)
     # Stage outside Assets, publish once to avoid importing half-written shaders.
     with staging_directory(parent if output_parent is not None else project,'shaderreforge-export-') as tmp:
-        stage=tmp/target.name;stage.mkdir();items=[];results={};diagnostics=[];reused=[]
+        stage=tmp/target.name;stage.mkdir();items=[];results={};diagnostics=[];reused=[];modern_rows={}
         def read_parsed(s):
             need(s['folder'] in by_key,'dependency analysis unavailable: '+s['name'])
             if existing(s) and s['folder'] not in published_passes:checked_existing(s)
@@ -982,6 +1138,25 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility):
             if existing(s):
                 names[s['folder']]=existing(s)[0]['shader']
         graph=DependencyGraph(namespace,r.get('shader_catalog',r['shaders']),read_parsed,names=names,available_passes=published_passes.get)
+        def research_pass(shader,pass_name):
+            # Stage-only exception for an exact, complete named pass of an
+            # otherwise inferred modern candidate. Never permits Fallback.
+            key=shader['folder'];row=results.get(key,{})
+            if not (experimental_modern and allow_sparse and row.get('experimentalModern') and row.get('status')=='INFERRED_STAGE_CANDIDATE'):return False
+            f=existing(shader)[1].parent if existing(shader) else stage/Path(key).name
+            source=f/'Recovered.shader';plan_path=f/'ValidationPlan.json'
+            if not source.is_file() or not plan_path.is_file():return False
+            vp=json.loads(plan_path.read_text(encoding='utf-8'))
+            if vp.get('shader')!=row['shader'] or not vp.get('inferredStagePairing'):return False
+            if hashlib.sha256(source.read_bytes()).hexdigest()!=vp.get('sourceSha256'):return False
+            matches=[p for p in vp['passes'] if p.get('name','').upper()==pass_name.upper()]
+            if len(matches)!=1 or matches[0].get('pairing') or not matches[0].get('variants'):return False
+            if any(v.get('inferredPair') for v in matches[0]['variants']):return False
+            if vp.get('observedOnly') and not (f/'SparseCoverage.json').is_file():return False
+            selected=matches[0];coverage=f/'SparseCoverage.json'
+            if coverage.exists() and any((p['subshader'],p['passIndex'])==(selected['subshader'],selected['passIndex']) for p in json.loads(coverage.read_text(encoding='utf-8'))['passes']):return False
+            name,passes=shader_declarations(source,passes=True)
+            return name==quote(row['shader'])[1:-1] and pass_name.upper() in passes
         def build(s):
             key=s['folder']
             if key in results:return results[key]['status']=='DESKTOP_CANDIDATE'
@@ -995,15 +1170,29 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility):
             graph.active.add(key);failure_context={}
             try:
                 plan_rows=[];sparse=[];native=[]
-                n,src=assemble(root,s,r,namespace,lambda ref,kind:graph.resolve(key,ref,kind,build),plan_rows,allow_sparse,sparse,failure_context,True,native,sampler_calibration=calibration,export_name=names[key],qualified_shortcuts=not compatibility)
+                if experimental_modern:
+                    from modern_bindings import build as build_modern
+                    md=json.loads((root/key/'metadata.json').read_text(encoding='utf-8'))
+                    if any(prog.get('m_PlayerSubPrograms') for sub in md['m_ParsedForm']['m_SubShaders'] for pa in sub['m_Passes'] for prog in pa.values() if isinstance(prog,dict)):
+                        en=json.loads((root/key/'program_index.json').read_text(encoding='utf-8'))
+                        modern_rows[key]=build_modern(md,en,root,s['unity_version'],s['build_target'])
+                        item['experimentalModern']=True
+                n,src=assemble(root,s,r,namespace,lambda ref,kind:graph.resolve(key,ref,kind,build,research_pass=research_pass if experimental_modern and allow_sparse else None),plan_rows,allow_sparse,sparse,failure_context,True,native,sampler_calibration=calibration,export_name=names[key],qualified_shortcuts=not compatibility,modern_variants=modern_rows.get(key))
                 (f/'Recovered.shader').write_text(src,encoding='utf-8',newline='\n')
-                (f/'ValidationPlan.json').write_text(json.dumps({'version':1,'shader':n,'sourceSha256':hashlib.sha256(src.encode('utf-8')).hexdigest(),'passes':plan_rows,**({'observedOnly':True} if sparse else {})},indent=2,ensure_ascii=False),encoding='utf-8')
-                item.update(status='OBSERVED_ONLY_CANDIDATE' if sparse else 'DESKTOP_CANDIDATE',shader=n)
+                inferred=any('INFERRED_STAGE_PAIRING' in rec.get('model',[]) for rec in native)
+                dependency_research=any(e['source']=='research_exact_pass_of_inferred_target' for e in graph.edges[key])
+                research_plan={'experimentalModern':True,'runtimeQualification':'NOT_RUN','reconstructionModels':native} if key in modern_rows else {}
+                if inferred:research_plan['inferredStagePairing']=True
+                if dependency_research:research_plan['researchDependencies']=[e for e in graph.edges[key] if e['source']=='research_exact_pass_of_inferred_target']
+                (f/'ValidationPlan.json').write_text(json.dumps({'version':1,'shader':n,'sourceSha256':hashlib.sha256(src.encode('utf-8')).hexdigest(),'passes':plan_rows,**({'observedOnly':True} if sparse else {}),**research_plan},indent=2,ensure_ascii=False),encoding='utf-8')
+                item.update(status='INFERRED_STAGE_CANDIDATE' if inferred else 'RESEARCH_DEPENDENCY_CANDIDATE' if dependency_research else 'OBSERVED_ONLY_CANDIDATE' if sparse else 'DESKTOP_CANDIDATE',shader=n)
+                if inferred:item['inferredStagePairing']=True
+                if dependency_research:item['researchDependency']=True
                 if native:item['reconstructionModels']=native
                 if sparse:
-                    item['reason']='sparse keyword domain: observed variants only; missing combinations intentionally fail compilation; not eligible for automatic A/B'
+                    item['reason']='sparse keyword domain: missing combinations intentionally fail compilation; not eligible for automatic A/B' if inferred else 'sparse keyword domain: observed variants only; missing combinations intentionally fail compilation; not eligible for automatic A/B'
                     (f/'SparseCoverage.json').write_text(json.dumps({'scope':'Partial experimental shader; missing states are not reconstructed','passes':sparse},indent=2),encoding='utf-8')
-            except (Blocked,KeyError,ValueError,TypeError,IndexError) as ex:
+            except (Blocked,KeyError,ValueError,TypeError,IndexError,OSError) as ex:
                 item.update(status='BLOCKED',reason=str(ex))
                 diag={'folder':f.name,'original':s['name'],'reason':str(ex),**failure_context}
                 shas=([diag['sha256']] if 'sha256' in diag else diag.get('programs',[]))
@@ -1018,9 +1207,10 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility):
                 reused.append(existing(s)[0])
                 continue
             build(s);item=results[s['folder']];f=stage/item['folder']
-            write_shader_metadata(root/s['folder'], f, item, r, diagnostics)
+            write_shader_metadata(root/s['folder'], f, item, r, diagnostics,modern_rows.get(s['folder']))
             (f/'Recovery.json').write_text(json.dumps(item,indent=2,ensure_ascii=False),encoding='utf-8');items.append(item)
         summary={'export_version':'0.7.0-preview','observed_sparse_enabled':allow_sparse,'analysis_version':r.get('version'),'input':r['input'],'input_sha256':r['input_sha256'],'analysis':str(root),'selected':len(items),'excluded':len(r['excluded_shaders']),'statuses':dict(collections.Counter(i['status'] for i in items)),'shaders':items}
+        if modern_rows:summary['export_version']='0.7.0-preview-public.8'
         if reused:summary['reused']=len(reused)
         if not items and target.exists():
             print('PROJECT EXPORT '+str(target),flush=True)
@@ -1042,6 +1232,8 @@ if __name__=='__main__':
     p.add_argument('project')
     p.add_argument('--stage-export',help='Prepare the export under a new folder outside Unity Assets and Packages')
     p.add_argument('--observed-sparse',action='store_true',help='Opt in to incomplete sparse-domain candidates with explicit missing-state errors')
+    p.add_argument('--modern',action='store_true',help='Reconstruct Unity 2022.3.22f1 Win64 D3D11 PlayerSubPrograms')
+    p.add_argument('--experimental-modern',action='store_true',help='Stage-only 2022.3.22f1 D3D11 parameter mapping research; never publishes to Assets')
     p.add_argument('--legacy-export',action='store_true',help='Use Assets/FACSRecoveredShaders and FACS/Recovered shader names')
     a=p.parse_args()
-    export_report(a.analysis,a.project,a.observed_sparse,output_parent=a.stage_export,compatibility=a.legacy_export)
+    export_report(a.analysis,a.project,a.observed_sparse,output_parent=a.stage_export,compatibility=a.legacy_export,experimental_modern=a.experimental_modern,modern=a.modern)

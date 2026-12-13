@@ -57,7 +57,7 @@ def published_shaders(target,digest):
             payload=json.loads(manifest.read_bytes())
             if payload['input_sha256']!=digest:raise ExportConflict('Existing export belongs to a different input')
             for row in payload['shaders']:
-                if row['status'] not in ('DESKTOP_CANDIDATE','OBSERVED_ONLY_CANDIDATE'):continue
+                if row['status'] not in ('DESKTOP_CANDIDATE','OBSERVED_ONLY_CANDIDATE','RESEARCH_DEPENDENCY_CANDIDATE','INFERRED_STAGE_CANDIDATE'):continue
                 folder=row['folder']
                 if not folder or folder in ('.','..') or any(c in folder for c in '/\\:'):
                     raise ExportConflict('Invalid existing export folder')

@@ -4,7 +4,17 @@ from dxbc import dxbc_container
 from sampler_calibration import MODES, SOURCE_VERSION
 
 
-def inline_bindings(path, expected, serialized, bindings, *, unresolved=None, calibration=None):
+def measured_modes():
+    # Exact inverse of the 60 Unity 2022.3.22f1 Win64 probe results.
+    # No masking: mixed axis modes, comparison and unknown bits stay blocked.
+    return {f + 84*w + 512*a: '_'.join(filter(None,(name,wrap,aniso)))
+            for f,name in enumerate(('Point','Linear','Trilinear'))
+            for w,wrap in enumerate(('Repeat','Clamp','Mirror','MirrorOnce'))
+            for a,aniso in enumerate(('', 'Aniso2','Aniso4','Aniso8','Aniso16'))}
+
+MODERN_MODES=measured_modes()
+
+def inline_bindings(path, expected, serialized, bindings, *, unresolved=None, calibration=None, modern=False):
     blob=path.read_bytes()
     if hashlib.sha256(blob).hexdigest()!=expected:raise ValueError('sampler DXBC hash mismatch')
     found={}
@@ -29,10 +39,15 @@ def inline_bindings(path, expected, serialized, bindings, *, unresolved=None, ca
     result={};seen=set()
     for s in serialized:
         slot,code=s['bindPoint'],s['sampler']
-        if slot<0 or slot in seen or slot in texture_slots:raise ValueError('ambiguous inline sampler slot')
+        if type(slot) is not int or not 0<=slot<16 or slot in seen or slot in texture_slots:raise ValueError('ambiguous inline sampler slot')
         seen.add(slot)
         name=found.get(slot,'')
-        if code==84 and re.fullmatch(r'sampler_(?:[0-9]+_)?point_clamp',name,re.I):
+        if modern:
+            if type(code) is not int or code not in MODERN_MODES:raise ValueError(f'unknown inline sampler s{slot} state {code}')
+            mode=MODERN_MODES[code]
+            if name and not re.fullmatch(r'sampler_(?:[0-9]+_)?'+mode,name,re.I):raise ValueError('modern sampler contradicts same-program RDEF')
+            result[slot]=f'sampler_{slot}_{mode}'
+        elif code==84 and re.fullmatch(r'sampler_(?:[0-9]+_)?point_clamp',name,re.I):
             result[slot]='facs_inline_point_clamp_s'+str(slot)
         elif calibration is not None and code in (85,86):
             mode=calibration['mapping'].get(str(code),'')

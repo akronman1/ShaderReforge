@@ -1,7 +1,7 @@
 # ShaderReforge
 
 **From bytecode to source.**  
-**0.7.0-preview-public.7** · Unity 2022.3.22f1 · Python 3.10+
+**0.7.0-preview-public.8** · Unity 2022.3.22f1 · Python 3.10+
 
 Open **Tools → ShaderReforge** and choose **Open File**, **Open Folder**, or drop files or folders onto the window. Inputs are detected by header. Expand a container and its serialized files to browse objects, search by name or path ID, and inspect shader GPU formats.
 
@@ -9,10 +9,6 @@ Choose **Decompile Selected** or **Decompile All**. The two exclusion toggles ab
 
 The default export uses `Assets/RecoveredShaders` and `Recovered/<input hash>/…`. Older projects can use the legacy paths and ShaderLab names. DXBC is the decompilation backend.
 
-[Install](INSTALL.md) · [Migration](MIGRATION.md) · [Supported formats](SUPPORTED_FORMATS.md) · [Provenance](THIRD_PARTY_NOTICES.md) · [Changelog](CHANGELOG.md) · [Русский](README_RU.md)
+For Unity 2022.3.22f1 Win64 D3D11 PlayerSubPrograms, enable **Reconstruct Unity 2022.3.22f1 D3D11 PlayerSubPrograms** under **Python and export options** or use `--modern`. Start with a new project for comparisons. **Include partial keyword variants** (`--observed-sparse`) also allows explicitly marked inferred stage pairs and exact UsePass dependencies. Review `ExportReport.json`, `ValidationPlan.json` and any `SparseCoverage.json`. Compilation alone cannot establish equivalence to the original scene.
 
-## License
-
-Copyright © 2026 akronman1 (original ShaderReforge contributions).
-
-Licensed under the Open Software License version 3.0 ([OSL-3.0](LICENSE)). Please read and expressly accept the license before using or redistributing the tool. Third-party terms and provenance are described in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The license does not automatically apply to input assets or recovered shaders merely because ShaderReforge processed them.
+[Validation report (RU)](TEST_REPORT_RU.md) · [Parameter layout](BINARY_FORMAT.md) · [Install](INSTALL.md) · [Migration](MIGRATION.md) · [Supported formats](SUPPORTED_FORMATS.md) · [Provenance](THIRD_PARTY_NOTICES.md) · [Changelog](CHANGELOG.md) · [Русский](README_RU.md)

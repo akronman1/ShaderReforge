@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0-preview-public.8
+
+- Adds opt-in PlayerSubPrograms reconstruction in the Editor and CLI for Unity 2022.3.22f1 Win64 D3D11. Checks parameter indices, hashes, common layouts, stage masks, keyword scopes and signatures.
+- Maps 60 measured inline sampler codes, including 1622, and preserves their explicit sampler slots.
+- Keeps dependent toggles distinct, records partial coverage and filters unsupported split states in eligible D3D builds. Marks inferred VS/PS combinations and exact UsePass dependencies separately.
+- Restores paired ordinary and instanced properties, ShaderLab flags and Integer defaults. Rebuilds modern HLSL from verified DXBC, bounds split array reads and shares identical sections.
+- Includes large LZMA handling from the development series, synthetic probes, Unity stage validation and a deterministic release builder. See the [validation report](TEST_REPORT_RU.md) for limits.
+
 ## 0.7.0-preview-public.7
 
 - Applies the bounded name scan before decoding shaders excluded by Decompile All filters. Explicit selection and its dependencies keep the existing object reader and limits.

@@ -25,13 +25,17 @@ Opening or indexing an asset does not invoke decompilation. GPU classification r
 
 [Unity Shader Import settings](https://docs.unity.cn/Manual/class-ShaderImporter.html) · [SMOL-V format](https://github.com/aras-p/smol-v)
 
-## Reader limits in public.5
+## Reader limits
 
 The native reader bounds serialized metadata ranges. Per-file limits include 200,000 TypeTree nodes and 500,000 object index entries. Each object has quotas for aggregate values, estimated Python allocation, captured bytes and nesting. Packed byte arrays have a separate payload budget. The optional UnityPy reader uses the same object decoder. Supported native revisions are preflighted before UnityPy indexes them.
 
 The shader reader limits segment counts, expanded segment bytes and cumulative record bytes per shader. DXBC IR has token, instruction and signature quotas. A recognized GPU header indicates a structurally plausible payload. Raw SMOL-V streams expose a decoded size in their header. The Unity Vulkan wrapper additionally identifies the bounds of each encoded stage.
 
 [DXIL header](https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DxilContainer/DxilContainer.h) · [SPIR-V binary format](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#_physical_layout_of_a_spir_v_module_and_instruction) · [Metal library format observations](https://github.com/YuAo/MetalLibraryArchive)
+
+## PlayerSubPrograms in public.8
+
+Opt in with `--modern` for the [measured parameter layout](BINARY_FORMAT.md). Qualification covers Unity 2022.3.22f1, StandaloneWindows64, Built-in RP, D3D11 VS and PS. A successful browser classification or analysis does not imply exportability. The normal modern planner requires complete coverage. With `--observed-sparse`, separate statuses distinguish partial coverage, inferred stage pairs and exact named-pass dependencies. Unsupported layouts and unknown sampler states remain blocked.
 
 ## Lighting keyword domains
 

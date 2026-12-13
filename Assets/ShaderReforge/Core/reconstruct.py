@@ -16,10 +16,19 @@ def repair_variant_keywords(parsed, variants):
         v=dict(v)
         if v.get('variant',-1)>=0:
             pa=parsed['m_SubShaders'][v['subshader']]['m_Passes'][v['pass']]
-            sp=pa[v['stage']]['m_SubPrograms'][v['variant']]
+            prog=pa[v['stage']]
+            if 'modern_group' in v:
+                from modern_bindings import keyword_data
+                group=v['modern_group'];sp=prog['m_PlayerSubPrograms'][group][v['variant']]
+                if prog['m_ParameterBlobIndices'][group][v['variant']]!=v['parameter_blob_index']:
+                    raise ValueError('cached modern parameter reference mismatch')
+                kw,flags=keyword_data(parsed,sp)
+                if kw!=v['keywords_from_pass'] or flags!=v['modern_keyword_flags']:
+                    raise ValueError('cached modern keyword mismatch')
+            else:sp=prog['m_SubPrograms'][v['variant']]
             if sp.get('m_BlobIndex')!=v['blob_index'] or sp.get('m_GpuProgramType')!=v['gpu_program_type']:
                 raise ValueError('cached variant does not match original metadata')
-            v['keywords_from_pass']=keyword_names(pa,sp)
+            if 'modern_group' not in v:v['keywords_from_pass']=keyword_names(pa,sp)
         result.append(v)
     return result
 
@@ -55,11 +64,28 @@ def drawer_attribute(a):
     return 'FACSLongEnum(FACS_'+payload+')'
 
 
-def prop(p):
+PROPERTY_FLAGS=('HideInInspector','PerRendererData','NoScaleOffset','Normal','HDR',
+                'Gamma','NonModifiableTextureData','MainTexture','MainColor')
+
+def prop(p,*,modern=False):
     n=p.get('m_Name','');t=p.get('m_Type');v=[p.get(f'm_DefValue[{i}]',p.get(f'm_DefValue_{i}_',0.0)) for i in range(4)]
     if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',n):return '// unsupported property '+quote(n)
     attrs=''.join('['+drawer_attribute(a)+'] ' for a in p.get('m_Attributes',[]) if isinstance(a,str) and '\n' not in a)
-    if t in (0,1):typ=['Color','Vector'][t];default='('+', '.join(map(num,v))+')'
+    if modern:
+        flags=p.get('m_Flags',0)
+        if type(flags) is not int or not 0<=flags<1<<len(PROPERTY_FLAGS):
+            return '// unsupported property flags '+quote(n)
+        attrs+=''.join('['+label+'] ' for i,label in enumerate(PROPERTY_FLAGS)
+                       if flags&(1<<i) and label not in p.get('m_Attributes',[]))
+    if modern and t==5:
+        import struct
+        val=p.get('integer_default_bits')
+        if val is None and isinstance(v[0],float) and math.isfinite(v[0]):
+            val=struct.unpack('<i',struct.pack('<f',v[0]))[0]
+        if type(val) is not int or not -(1<<31)<=val<(1<<31):
+            return '// unavailable integer default '+quote(n)
+        typ='Integer';default=str(val)
+    elif t in (0,1):typ=['Color','Vector'][t];default='('+', '.join(map(num,v))+')'
     elif t==2:typ='Float';default=num(v[0])
     elif t==3:typ=f'Range({num(v[1])}, {num(v[2])})';default=num(v[0])
     elif t==4:
@@ -99,7 +125,8 @@ def state(s):
 def skeleton(shader, variants):
     parsed=shader.get('m_ParsedForm',{});name=parsed.get('m_Name') or shader.get('m_Name','Unnamed')
     lines=['// INCOMPLETE ShaderLab reconstruction. Not a compilable replacement.', '// GPU stage code and variants are separate artifacts; do not rename to .shader.', 'Shader '+quote(name),' {','  Properties {']
-    lines+=['    '+prop(p) for p in parsed.get('m_PropInfo',{}).get('m_Props',[])];lines+=['  }']
+    modern=any('modern_group' in row for row in variants)
+    lines+=['    '+prop(p,modern=modern) for p in parsed.get('m_PropInfo',{}).get('m_Props',[])];lines+=['  }']
     for si,sub in enumerate(parsed.get('m_SubShaders',[])):
         lines+=['  SubShader {','    '+tags(sub.get('m_Tags',{})),f'    LOD {sub.get("m_LOD",0)}']
         for pi,p in enumerate(sub.get('m_Passes',[])):

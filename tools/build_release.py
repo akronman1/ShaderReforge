@@ -9,7 +9,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-RELEASE='0.7.0-preview-public.7'
+RELEASE='0.7.0-preview-public.8'
 NAME='ShaderReforge_'+RELEASE
 PREFIX='Assets/ShaderReforge'
 GUID=re.compile(rb'(?m)^guid: ([0-9a-f]{32})\r?$')
@@ -27,7 +27,7 @@ def canonical(path):
 def content(root):
     product=root/PREFIX
     assets={str(path.relative_to(root).as_posix()):canonical(path)
-            for path in product.rglob('*') if path.is_file()}
+            for path in product.rglob('*') if path.is_file() and '__pycache__' not in path.parts and path.suffix!='.pyc'}
     assets[PREFIX+'.meta']=canonical(root/(PREFIX+'.meta'))
     guids={}
     for path,blob in sorted(assets.items()):
@@ -91,7 +91,12 @@ def main():
     pack=dist/(NAME+'.unitypackage')
     unity_package(pack,assets,guids)
     source=dist/(NAME+'_Source.zip')
-    extra=[*root.glob('*.md'),root/'.gitignore',root/'LICENSE',root/'PACKAGE_MANIFEST.json',*root.glob('tests/*.py'),*root.glob('tools/*.py')]
+    documents=[*root.glob('*.md'),root/'PUBLIC8_VALIDATION.json']
+    extra=[*documents,root/'LICENSE',root/'.gitignore',root/'PACKAGE_MANIFEST.json',
+           *root.glob('tests/*.py'),*root.glob('tools/*.py'),*root.glob('tools/*.cs'),
+           root/'tools/Properties.shader',root/'tools/Scopes.shader']
+    if any(Path(p).suffix not in TEXT_FILES for p in assets):
+        raise ValueError('Unexpected asset in product directory')
     contents={**assets,**{path.relative_to(root).as_posix():canonical(path) for path in extra}}
     with zipfile.ZipFile(source,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=9) as output:
         for name,data in sorted(contents.items()):
@@ -104,9 +109,9 @@ def main():
         assert {name:check.read(name) for name in check.namelist()}==contents
     base['archives']={path.name:describe(path.read_bytes()) for path in (pack,source)}
     (dist/'PACKAGE_MANIFEST.json').write_text(json.dumps(base,indent=2,sort_keys=True)+'\n',encoding='utf-8',newline='\n')
-    for doc in root.glob('*.md'):
-        (dist/doc.name).write_bytes(doc.read_bytes())
-    (dist/'LICENSE').write_bytes((root/'LICENSE').read_bytes())
+    for doc in documents:
+        (dist/doc.name).write_bytes(canonical(doc))
+    (dist/'LICENSE').write_bytes(canonical(root/'LICENSE'))
     checksums=dist/'SHA256SUMS.txt'
     checksums.write_text(''.join(f"{describe(path.read_bytes())['sha256']}  {path.name}\n"
                                for path in sorted(dist.iterdir()) if path.is_file() and path!=checksums),

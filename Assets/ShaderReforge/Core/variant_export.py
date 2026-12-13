@@ -85,13 +85,23 @@ def expanded_domain(fixed,groups):
     return {frozenset(fixed).union(*c) for c in itertools.product(*(choices for _,choices in groups))}
 
 
-def scopes_from_pass(pa, variants):
+def scopes_from_pass(pa, variants, *, experimental_local_flags=False):
     names=pa.get('m_NameIndices',[])
     if isinstance(names,dict):names=list(names.items())
     names={int(x['second'] if isinstance(x,dict) else x[1]):str(x['first'] if isinstance(x,dict) else x[0]) for x in names}
     scopes={}
     for v in variants:
         if v['variant']<0 or key(v)&STEREO:continue
+        if 'modern_group' in v:
+            # Scoped to the 2022.3.22f1 Win64 fixture.
+            flags=v.get('modern_keyword_flags',{})
+            allowed=(0,1) if experimental_local_flags else (0,)
+            require(set(flags)==set(v['keywords_from_pass']) and all(type(f) is int and f in allowed for f in flags.values()),'modern keyword scope flags not qualified')
+            for k,f in flags.items():
+                scope='local' if f==1 else 'global'
+                require(scopes.get(k,scope)==scope,'conflicting modern keyword scope '+k)
+                scopes[k]=scope
+            continue
         sp=pa[v['stage']]['m_SubPrograms'][v['variant']]
         for field,scope in [('m_KeywordIndices','global'),('m_GlobalKeywordIndices','global'),('m_LocalKeywordIndices','local')]:
             for idx in sp.get(field,[]):
@@ -101,12 +111,24 @@ def scopes_from_pass(pa, variants):
                 scopes[k]=scope
     return scopes
 
+def stage_keys(table):
+    # A shared keyword stripped in one stage must not become stage-private.
+    observed=set().union(*table)
+    masks={frozenset(v['modern_stage_mask']) for v in table.values() if 'modern_stage_mask' in v}
+    if not masks:return observed
+    require(len(masks)==1 and all('modern_stage_mask' in v for v in table.values()),'inconsistent stage masks')
+    mask=masks.pop()
+    require(observed<=mask,'keyword outside stage mask')
+    return mask
+
 def paired_domain(variants,allow_tessellation=False):
     stages=['progVertex','progFragment']
     if allow_tessellation and any(v['stage'] in ('progHull','progDomain') for v in variants):stages+=['progHull','progDomain']
     if any(v['stage']=='progGeometry' for v in variants):stages.append('progGeometry')
     tables=[stage_table(variants,stage) for stage in stages]
-    keys=[set().union(*table) for table in tables]
+    keys=[stage_keys(table) for table in tables]
+    active=set().union(*(set().union(*t) for t in tables))
+    keys=[k&active for k in keys]
     # One observed stage must explicitly provide the complete keyword domain.
     # Its projection must equal each other stage domain. Never Cartesian-join
     # independent stage variants for which no complete pair/triple was observed.
@@ -115,6 +137,27 @@ def paired_domain(variants,allow_tessellation=False):
             domain={v:tuple(other[v&k] for k,other in zip(keys,tables)) for v in table}
             require(len(domain)<=4096,'variant domain too large');return domain
     raise VariantError('unpaired desktop variants')
+
+
+def projected_desktop_domain(variants):
+    """Research-only natural join of two stage projections. This does not
+    prove that a full keyword tuple existed in the original build."""
+    require(variants and all(v.get('modern_qualification')=='UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH' and v['stage'] in ('progVertex','progFragment') for v in variants),'stage projection requires qualified modern VS/PS')
+    a,b=(stage_table(variants,stage) for stage in ('progVertex','progFragment'))
+    active=set().union(*a,*b)
+    ak,bk=(stage_keys(t)&active for t in (a,b));shared=ak&bk
+    require((shared or all("modern_stage_mask" in v for v in variants)) and ak-bk and bk-ak,'stage projection lacks independent shared domain')
+    require({k&shared for k in a}=={k&shared for k in b},'stage projection shared domains differ')
+    buckets={}
+    for k,v in b.items():buckets.setdefault(k&shared,[]).append((k,v))
+    domain={}
+    for k,v in a.items():
+        for l,w in buckets[k&shared]:
+            combined=k|l
+            require(combined not in domain and len(domain)<4096,'ambiguous or oversized stage projection')
+            domain[combined]=(v,w)
+    require({k&ak for k in domain}==set(a) and {k&bk for k in domain}==set(b),'stage projection loses source variants')
+    return domain
 
 
 # Research model derived from repeatable projections of the saved 2021 D3D11
@@ -267,13 +310,57 @@ def qualified_lighting_domain(pa, domain, scopes, allow_partial=False):
     return fixed,groups
 
 
-def plan(pa, variants, allow_sparse=False, allow_native=False, *, qualified_shortcuts=False):
-    domain=paired_domain(variants,allow_native)
-    scopes=scopes_from_pass(pa,variants)
+def coupled_keywords(domain):
+    """Report identical nonconstant occurrence vectors, never alias material keys."""
+    columns={}
+    for k in sorted(set().union(*domain)):
+        bits=tuple(k in v for v in domain)
+        if not all(bits):columns.setdefault(bits,[]).append(k)
+    return [names for names in columns.values() if len(names)>1]
+
+def scoped_stage_groups(groups,domain):
+    # Omitting stage-private keys from the other compiler invocation must
+    # select a real row with exactly the same program and bindings.
+    rows=next(iter(domain.values()))
+    if len(rows)!=2 or not all('modern_stage_mask' in v for v in rows):return groups
+    masks=[set(v['modern_stage_mask']) for v in rows]
+    removed=[set(),set()]
+    defaults=[set(),set()]
+    result=[]
+    for scope,choices in groups:
+        keys=set().union(*choices)
+        if scope in ('local','global') and not keys&{'INSTANCING_ON','PROCEDURAL_INSTANCING_ON'}:
+            for i,suffix in enumerate(('vertex','fragment')):
+                if not keys<=masks[i]-masks[1-i]:continue
+                omit=removed[1-i]|keys
+                default=defaults[1-i]|(frozenset() if frozenset() in choices else choices[0])
+                if all((k-omit)|default in domain and domain[(k-omit)|default][1-i] is pair[1-i] for k,pair in domain.items()):
+                    defaults[1-i]=default
+                    removed[1-i]=omit
+                    scope=('local_' if scope=='local' else '')+suffix
+        result.append((scope,choices))
+    return result
+
+def plan(pa, variants, allow_sparse=False, allow_native=False, *, qualified_shortcuts=False, experimental_local_flags=False, projection_records=None):
+    try:domain=paired_domain(variants,allow_native)
+    except VariantError as ex:
+        if str(ex)!='unpaired desktop variants' or projection_records is None or not allow_sparse:raise
+        domain=projected_desktop_domain(variants)
+        projection_records.append({"qualification":"INFERRED_SHARED_STAGE_PROJECTION_NOT_ORIGINAL_PAIRS","combinedCount":len(domain)})
+    scopes=scopes_from_pass(pa,variants,experimental_local_flags=experimental_local_flags)
     try:fixed,groups=factor_domain(domain,scopes)
     except VariantError as ex:
         if not str(ex).startswith("sparse keyword domain"):raise
-        if allow_native:
+        if projection_records is not None and allow_sparse and coupled_keywords(domain):
+            # Native lighting expansion can add unrelated holes for dependent local toggles.
+            # Prefer the smaller proven cover, preserving #error for every absent tuple.
+            fixed,groups,_=sparse_groups(domain,scopes,limit=131072,research_default=True)
+            if allow_native and qualified_shortcuts:
+                try:other=qualified_lighting_domain(pa,domain,scopes,allow_partial=True)
+                except VariantError:pass
+                else:
+                    if len(expanded_domain(*other))<len(expanded_domain(fixed,groups)):fixed,groups=other
+        elif allow_native:
             lighting=qualified_lighting_domain if qualified_shortcuts else native_domain
             try:fixed,groups=lighting(pa,domain,scopes,allow_partial=allow_sparse)
             except VariantError:
@@ -282,6 +369,7 @@ def plan(pa, variants, allow_sparse=False, allow_native=False, *, qualified_shor
         elif allow_sparse:fixed,groups,_=sparse_groups(domain,scopes)
         else:raise
     require(not any(k.startswith('UNITY_PASS_') for k in set().union(*domain)-fixed),'dynamic implicit Unity pass keyword')
+    if projection_records is not None:groups=scoped_stage_groups(groups,domain)
     return domain, fixed, groups
 
 def directives(fixed,groups):
@@ -292,7 +380,14 @@ def directives(fixed,groups):
             result.append('#pragma '+pragma)
             if skips:result.append('#pragma skip_variants '+' '.join(skips.split(',')))
             continue
-        result.append('#pragma multi_compile'+('_local' if scope=='local' else '')+' '+' '.join(next(iter(k)) if k else '_' for k in choices))
+        result.append('#pragma multi_compile'+('_'+scope if scope in ('local','local_vertex','local_fragment','vertex','fragment') else '')+' '+' '.join(next(iter(k)) if k else '_' for k in choices))
+        # A mandatory stage-specific enum is absent when Unity compiles
+        # the opposite stage. Use its proven representative in that stage only.
+        if scope.endswith(('vertex','fragment')) and frozenset() not in choices:
+            other='VERTEX' if scope.endswith('fragment') else 'FRAGMENT'
+            absent=' && '.join('!defined('+next(iter(k))+')' for k in choices)
+            result.extend(['#if defined(SHADER_STAGE_'+other+') && '+absent,
+                           '#define '+next(iter(choices[0]))+' 1','#endif'])
     for k in sorted(fixed):
         if not k.startswith('UNITY_PASS_'):result.extend(['#ifndef '+k,'#define '+k+' 1','#endif'])
     return result
@@ -323,7 +418,7 @@ def inspect_domain(parsed, variants):
             row={'subshader':si,'pass':pi,'name':pa.get('m_State',{}).get('m_Name','')}
             vv=[v for v in variants if v['subshader']==si and v['pass']==pi]
             try:
-                domain=paired_domain(vv);scopes=scopes_from_pass(pa,vv)
+                domain=paired_domain(vv);scopes=scopes_from_pass(pa,vv,experimental_local_flags=all(v.get("modern_qualification")=="UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH" for v in vv))
                 keys=set().union(*domain);fixed=set.intersection(*(set(k) for k in domain));dynamic=keys-fixed
                 row.update(scopes={k:scopes.get(k,'global') for k in sorted(keys)},fixed=sorted(fixed),
                            observed=[dict(keywords=sorted(k),**{n:v['candidates'][0]['sha256'] for n,v in zip(('vertex','fragment','geometry'),stages)}) for k,stages in sorted(domain.items(),key=lambda x:tuple(sorted(x[0])))],

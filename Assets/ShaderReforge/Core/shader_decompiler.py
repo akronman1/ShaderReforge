@@ -153,7 +153,7 @@ def run(args):
         shader_count+=1;folder=shdir/shader_folder(filename,pid,name);folder.mkdir()
         entries=[];errors=[]
         md={k:v for k,v in obj.items() if k!='compressedBlob'};write_json(folder/'metadata.json',md)
-        slots=()
+        slots=();modern=False
         try:
             platforms=obj.get('platforms',[])
             slots=(D3D11_COMPILER_PLATFORM,) if D3D11_COMPILER_PLATFORM in platforms else tuple(platforms)
@@ -211,12 +211,25 @@ def run(args):
                     entry['format']='ERROR';entry['error']=str(ex);errors.append({'blob_index':i,'platform':p,'error':str(ex)})
                 entries.append(entry)
         except Exception as ex:errors.append({'error':str(ex)})
-        vv=variants(obj,entries);write_json(folder/'program_index.json',entries);write_json(folder/'variants.json',vv);(folder/'reconstructed.shaderlab.txt').write_text(skeleton(obj,vv),encoding='utf-8')
+        vv=variants(obj,entries)
+        if modern and unity=='2022.3.22f1' and is_windows_target(platform) and obj.get('platforms')==[4]:
+            from modern_bindings import build as build_modern
+            try:
+                vv=build_modern(obj,entries,out,unity,platform)
+                for v in vv:
+                    if v['binding_status']!='MATCHED':
+                        errors.append(dict(stage=v['stage'],blob_index=v['blob_index'],parameter_blob_index=v['parameter_blob_index'],error=v.get('reason','unresolved modern reference')))
+                decoded={v['parameter_blob_index'] for v in vv if v.get('modern_qualification')}
+                for e in entries:
+                    if e['format']=='PARAMETERS_UNDECODED' and e['blob_index'] in decoded:e['format']='PARAMETERS_DECODED'
+            except (ValueError,TypeError,KeyError,IndexError,OSError) as ex:
+                errors.append({'error':'modern binding qualification: '+str(ex)})
+        write_json(folder/'program_index.json',entries);write_json(folder/'variants.json',vv);(folder/'reconstructed.shaderlab.txt').write_text(skeleton(obj,vv),encoding='utf-8')
         summary=dict(loc,name=name,excluded_compiler_platforms=[int(p) for p in obj.get('platforms',[]) if int(p) not in slots],folder=folder.relative_to(out).as_posix(),programs=len(entries),formats=dict(collections.Counter(e['format'] for e in entries)),variant_count=len(vv),binding_status=dict(collections.Counter(x['binding_status'] for x in vv)),errors=errors)
         hashes={e['sha256'] for e in entries if 'sha256' in e}
         summary['unique_dxbc']=len(hashes)
         summary['candidate_status']=dict(collections.Counter(by_hash[h]['hlsl_status'] for h in hashes))
-        summary['all_dxbc_have_candidates']=bool(hashes) and not errors and all(e['format']=='DXBC' for e in entries) and all(v['binding_status']=='MATCHED' for v in vv) and all(by_hash[h]['hlsl_status'] in ('NATIVE_CANDIDATE_UNVALIDATED','EXTERNAL_CANDIDATE_UNVALIDATED') for h in hashes)
+        summary['all_dxbc_have_candidates']=bool(hashes) and not errors and all(e['format'] in ('DXBC','PARAMETERS_DECODED') for e in entries) and all(v['binding_status']=='MATCHED' for v in vv) and all(by_hash[h]['hlsl_status'] in ('NATIVE_CANDIDATE_UNVALIDATED','EXTERNAL_CANDIDATE_UNVALIDATED') for h in hashes)
         report['shaders'].append(summary);report['errors'].extend(dict(loc,shader=name,**err) for err in errors)
         print(f'{shader_count:3d} {name}: {len(entries)} program entries, {len(errors)} errors',flush=True)
     for filename,pid in sorted(chosen-located):
@@ -227,7 +240,7 @@ def run(args):
 
 def main(argv=None):
     p=argparse.ArgumentParser(prog='shaderreforge',description=__doc__)
-    p.add_argument('--version',action='version',version='ShaderReforge 0.7.0-preview-public.7')
+    p.add_argument('--version',action='version',version='ShaderReforge 0.7.0-preview-public.8')
     p.add_argument('bundle')
     p.add_argument('-o','--output',required=True)
     p.add_argument('--reader',choices=('native','unitypy'),default='native')
@@ -244,8 +257,10 @@ def main(argv=None):
     p.add_argument('--selection-file',type=Path,help='JSON object with a shaders list of serialized file names and path IDs')
     p.add_argument('--export-project',help='Unity project root: generate desktop ShaderLab candidates in Assets after analysis')
     p.add_argument('--observed-sparse',action='store_true',help='Opt in to partial sparse-domain ShaderLab candidates')
+    p.add_argument('--modern',action='store_true',help='Include 2022.3.22f1 Win64 D3D11 PlayerSubPrograms in the project export')
     p.add_argument('--legacy-export',action='store_true',help='Use Assets/FACSRecoveredShaders and FACS/Recovered shader names')
     a=p.parse_args(argv)
+    if a.modern and (a.legacy_export or not a.export_project):p.error('--modern requires --export-project without --legacy-export')
     if a.max_decompile is not None and a.max_decompile<0:p.error('negative limit')
     if a.decompiler and not Path(a.decompiler).is_file():p.error('decompiler executable missing')
     if a.fxc and not Path(a.fxc).is_file():p.error('FXC executable missing')
@@ -260,7 +275,7 @@ def main(argv=None):
         rc=run(a)
         if a.export_project:
             from project_export import export_report
-            export_report(a.output,a.export_project,a.observed_sparse,compatibility=a.legacy_export)
+            export_report(a.output,a.export_project,a.observed_sparse,compatibility=a.legacy_export,modern=a.modern)
         return rc
     except Exception as ex:print('ERROR: '+str(ex),file=sys.stderr);return 2
 if __name__=='__main__':sys.exit(main())

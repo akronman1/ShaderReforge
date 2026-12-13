@@ -23,3 +23,7 @@ The sampler calibration data retains its provenance digest. Optional UnityPy and
 ## Recovered shaders
 
 OSL-3.0 covers ShaderReforge itself. It does not automatically license the input assets or recovered shader source merely because the tool processed them. Rights and permissions relating to the input and output remain with their respective rights holders; any separately licensed ShaderReforge code actually incorporated in an output retains its applicable terms. Users are responsible for obtaining the permissions required to use and distribute recovered material.
+
+## dev.2 independent reference review
+
+Public RED_SIM repositories were consulted as external references for keyword declarations and layout investigation. See PUBLIC8_DEV2_REPORT.json for pinned revisions. No RED_SIM shader source, library, asset or runtime dependency is incorporated in this distribution. Original authorship and applicable upstream terms are unchanged.

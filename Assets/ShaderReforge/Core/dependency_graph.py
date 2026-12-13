@@ -43,7 +43,7 @@ class DependencyGraph:
         self.active = set()
         self.edges = defaultdict(list)
 
-    def resolve(self, owner, reference, kind, build):
+    def resolve(self, owner, reference, kind, build, *, research_pass=None):
         if kind == 'UsePass':
             target, sep, pass_name = reference.rpartition('/')
             if not sep or not target or not pass_name: raise DependencyError('invalid UsePass reference '+reference)
@@ -64,9 +64,10 @@ class DependencyGraph:
                 existing=self.available_passes(key) if self.available_passes else None
                 if existing is not None and pass_name.upper() not in existing:
                     raise DependencyError('published shader no longer declares UsePass target '+reference)
-            if not build(shader): raise DependencyError(kind+' target blocked: '+target)
+            if build(shader):source = 'recovered'
+            elif kind=='UsePass' and research_pass is not None and research_pass(shader,pass_name):source='research_exact_pass_of_inferred_target'
+            else:raise DependencyError(kind+' target blocked: '+target)
             resolved = self.recovered_names[key]
-            source = 'recovered'
         else:
             target = LEGACY_ALIASES.get(target,target)
             if target not in KNOWN_BUILTINS: raise DependencyError('unresolved '+kind+' shader '+original)

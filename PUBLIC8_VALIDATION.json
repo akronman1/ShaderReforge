@@ -1,0 +1,138 @@
+{
+  "release": "0.7.0-preview-public.8",
+  "unity": "2022.3.22f1 (887be4894c44)",
+  "target": "StandaloneWindows64 D3D11 Built-in",
+  "modern": {
+    "sha256": "87c91441aec29a9a3d1ef4120cb90d32bf0fe373b9e0b11854f9c658228477d7",
+    "analysis": {
+      "discovered_shaders": 66,
+      "excluded_shaders": 29,
+      "shaders": 37,
+      "shaders_all_dxbc_have_candidates": 37,
+      "materials": 85,
+      "program_entries": 8506,
+      "unique_payloads": 3327,
+      "unique_formats": {
+        "DXBC": 3327
+      },
+      "entry_formats": {
+        "PARAMETERS_DECODED": 2245,
+        "DXBC": 6261
+      },
+      "variant_bindings": {
+        "MATCHED": 6303
+      },
+      "ir_status": {
+        "PARSED": 3327
+      },
+      "hlsl_status": {
+        "NATIVE_CANDIDATE_UNVALIDATED": 3327
+      },
+      "errors": 0
+    },
+    "strict": {
+      "DESKTOP_CANDIDATE": 29,
+      "BLOCKED": 8
+    },
+    "expanded": {
+      "DESKTOP_CANDIDATE": 29,
+      "RESEARCH_DEPENDENCY_CANDIDATE": 3,
+      "INFERRED_STAGE_CANDIDATE": 3,
+      "OBSERVED_ONLY_CANDIDATE": 2
+    }
+  },
+  "legacy": {
+    "sha256": "f137552848544d6ebb1ce461f7930fee911ef87a2032f4492a23430b6ba402d5",
+    "analysis": {
+      "discovered_shaders": 43,
+      "excluded_shaders": 32,
+      "shaders": 11,
+      "shaders_all_dxbc_have_candidates": 11,
+      "materials": 464,
+      "program_entries": 4736,
+      "unique_payloads": 1750,
+      "unique_formats": {
+        "DXBC": 1750
+      },
+      "entry_formats": {
+        "DXBC": 4736
+      },
+      "variant_bindings": {
+        "MATCHED": 5128
+      },
+      "ir_status": {
+        "PARSED": 1750
+      },
+      "hlsl_status": {
+        "NATIVE_CANDIDATE_UNVALIDATED": 1750
+      },
+      "errors": 0
+    },
+    "strict": {
+      "DESKTOP_CANDIDATE": 5,
+      "BLOCKED": 6
+    },
+    "expanded": {
+      "DESKTOP_CANDIDATE": 5,
+      "OBSERVED_ONLY_CANDIDATE": 6
+    }
+  },
+  "compilation": {
+    "stages": 2460,
+    "passes": 81,
+    "inferredPairs": 144,
+    "withMessages": 6,
+    "propertiesOnlyDifference": 18,
+    "shaders": 37,
+    "errors": 0,
+    "mode": "Combined Unity checks with identical pass plans and bytes from SubShader through EOF",
+    "warningShader": "Hidden/VRCLV/PointLightShadowRuntimeBlur"
+  },
+  "finalImport": {
+    "shaders": 37,
+    "propertiesChecked": 341
+  },
+  "partialBuild": {
+    "shaders": 2,
+    "excludedSplitStageRows": 96,
+    "retainedStageRows": 96
+  },
+  "calibration": {
+    "bundleSha256": "cdaf2416c38d5de7e37602ee090366982ec39cff9d97929b072d2581336c0c54",
+    "measured": 60,
+    "matches1622": [
+      "Trilinear_Clamp_Aniso8"
+    ],
+    "errors": {}
+  },
+  "runtime": {
+    "snowS1": {
+      "filter": 85,
+      "addressUVW": [
+        3,
+        3,
+        3
+      ],
+      "maxAnisotropy": 8
+    },
+    "usePassEqual": 12,
+    "instancingMaskDelta": [
+      0,
+      0,
+      0
+    ],
+    "scopeFixtureEqual": 16,
+    "sceneAB": "NOT_RUN"
+  },
+  "tests": {
+    "sourcePassed": 54,
+    "externalCorePassed": 143,
+    "externalCoreSkipped": 1,
+    "externalBrowserPassed": 30
+  },
+  "identicalFilesOnRepeat": {
+    "expanded": 226,
+    "legacyStrict": 62,
+    "legacySparse": 74
+  }
+}

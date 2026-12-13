@@ -1,6 +1,6 @@
 """Read-only UnityFS and embedded type trees. Native path: formats 17, 21, 22; optional UnityPy fallback."""
 import struct, lzma
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
 MAX_BYTES = 2 * 1024**3
@@ -100,14 +100,53 @@ def decompress(data, size, mode):
     if len(out)!=size: raise ValueError(f'decompression size mismatch {len(out)} != {size}')
     return out
 
+LZMA_CHUNK = 1024**2
+
+class DiskBlock:
+    """Slice interface over a bounded temporary expanded UnityFS block."""
+    def __init__(self, file, size):
+        self.file, self.size = file, size
+    def __getitem__(self, key):
+        if not isinstance(key, slice) or key.step not in (None, 1):
+            raise ValueError('unsupported block access')
+        a, b, _ = key.indices(self.size)
+        self.file.seek(a)
+        result = self.file.read(max(0, b-a))
+        if len(result) != max(0, b-a): raise ValueError('truncated temporary block')
+        return result
+
+def spool_lzma(data, offset, compressed_size, size, file):
+    """Expand a raw LZMA block in bounded chunks, without copying its input."""
+    if not 0 < size <= MAX_BYTES or compressed_size < 5 or offset < 0 or offset+compressed_size > len(data):
+        raise ValueError('invalid LZMA extent')
+    header = data[offset:offset+5]
+    p = header[0]; dictionary = int.from_bytes(header[1:5], 'little')
+    if p >= 225 or dictionary > MAX_BLOCK: raise ValueError('invalid LZMA properties')
+    dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[dict(id=lzma.FILTER_LZMA1, dict_size=dictionary, lc=p%9, lp=(p//9)%5, pb=p//45)])
+    pos = offset+5; end = offset+compressed_size; written = 0
+    while not dec.eof:
+        if dec.needs_input:
+            if pos == end: break  # Unity raw LZMA can omit an EOS marker.
+            stop = min(end, pos+LZMA_CHUNK)
+            chunk = data[pos:stop]; pos = stop
+        else:
+            chunk = b''
+        out = dec.decompress(chunk, max_length=min(LZMA_CHUNK, size-written+1))
+        if len(out) > size-written: raise ValueError('LZMA output overflow')
+        file.write(out); written += len(out)
+    if written != size: raise ValueError(f'decompression size mismatch {written} != {size}')
+    if dec.eof and (dec.unused_data or pos != end): raise ValueError('trailing LZMA data')
+    file.flush()
+    return DiskBlock(file, size)
+
 @contextmanager
 def bundle_index(path, diagnostics=False, memory_limit=MAX_BYTES):
     """Memory map compressed input, decompress only blocks intersecting requested ranges."""
-    import mmap, bisect
+    import mmap, bisect, tempfile
     from functools import lru_cache
     size=Path(path).stat().st_size
     if not 0<size<=MAX_BYTES: raise ValueError('bundle size outside native limit')
-    with open(path,'rb') as f, mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as data:
+    with open(path,'rb') as f, mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as data, ExitStack() as temporary:
         r=Reader(data);sig=r.cstring();version=r.u32();engine=r.cstring();revision=r.cstring()
         if sig!='UnityFS' or version not in (6,7,8):raise ValueError(f'unsupported bundle {sig} v{version}')
         declared=r.read('q');cs=r.u32();us=r.u32();flags=r.u32()
@@ -122,14 +161,22 @@ def bundle_index(path, diagnostics=False, memory_limit=MAX_BYTES):
         if flags&0x200:r.align(16)
         starts=[0];compressed=[];pos=r.pos
         for u,c,mode in blocks:
-            if not 0<u<=MAX_BLOCK or not 0<c<=MAX_BLOCK or pos+c>size-(cs if flags&0x80 else 0):raise ValueError('invalid block extent')
+            # Only large LZMA blocks use disk-backed expansion; other codecs keep the original caps.
+            limit=MAX_BYTES if mode&63==1 else MAX_BLOCK
+            if not 0<u<=limit or not 0<c<=limit or pos+c>size-(cs if flags&0x80 else 0):raise ValueError('invalid block extent')
             compressed.append(pos);pos+=c;starts.append(starts[-1]+u)
         if starts[-1]>memory_limit:raise ValueError('bundle expanded size limit')
-        visited=set();decoded=0
+        visited=set();decoded=0;spooled={}
         @lru_cache(maxsize=2)
         def block(i):
             nonlocal decoded
-            u,c,mode=blocks[i];off=compressed[i];visited.add(i);decoded+=u
+            u,c,mode=blocks[i];off=compressed[i];visited.add(i)
+            if mode&63==1 and max(u,c)>MAX_BLOCK:
+                if i not in spooled:
+                    file=temporary.enter_context(tempfile.TemporaryFile(mode='w+b'))
+                    spooled[i]=spool_lzma(data,off,c,u,file);decoded+=u
+                return spooled[i]
+            decoded+=u
             return decompress(data[off:off+c],u,mode&63)
         class Node:
             def __init__(self,offset,length):self.offset=offset;self.length=length
@@ -253,7 +300,15 @@ def value(r,node,budget=None,depth=0):
         if a[3]&0x4000:r.align()
     elif ch:
         budget.charge(heap=64+72*len(ch))
-        val={c[1]:value(r,c,budget,depth+1) for c in ch}
+        val={}
+        for c in ch:
+            # SerializedProperty stores Integer defaults as bits in a float.
+            # Capture before decoding, as a signaling NaN may lose payload bits.
+            if c[:2]==('float','m_DefValue[0]') and val.get('m_Type')==5 and 'm_DefTexture' in {x[1] for x in ch}:
+                budget.charge(heap=72)
+                val['integer_default_bits']=r.i32()
+                r.pos-=4
+            val[c[1]]=value(r,c,budget,depth+1)
     elif sz>=0:
         budget.charge(payload=sz)
         val=r.take(sz)

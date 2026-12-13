@@ -21,7 +21,7 @@ namespace ShaderReforge.Editor
         private string output = "", python = "", external = "", search = "", inputFilter = "";
         private string log = "", result = "", activity = "", resolvedPython = "", pythonSetting;
         private string selectionFile, runOutput;
-        private bool exportProject = true, partial, settings, showLog, legacyExport;
+        private bool exportProject = true, partial, modern, settings, showLog, legacyExport;
         private bool excludeKnown = true, excludePostprocessing = true;
         private int completed, failures, totalJobs;
         private Vector2 scroll, logScroll;
@@ -137,7 +137,7 @@ namespace ShaderReforge.Editor
             windowVisible = true;
             if (Event.current.type == EventType.Layout) Poll();
             EditorGUILayout.LabelField("ShaderReforge", EditorStyles.boldLabel);
-            EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.7", EditorStyles.miniLabel);
+            EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.8", EditorStyles.miniLabel);
             using (new EditorGUI.DisabledScope(process != null))
             {
                 using (new EditorGUILayout.HorizontalScope())
@@ -193,6 +193,12 @@ namespace ShaderReforge.Editor
                     {
                         partial = EditorGUILayout.ToggleLeft("Include partial keyword variants", partial);
                         legacyExport = EditorGUILayout.ToggleLeft("Use legacy export paths and shader names", legacyExport);
+                        if (!legacyExport)
+                        {
+                            modern = EditorGUILayout.ToggleLeft("Reconstruct Unity 2022.3.22f1 D3D11 PlayerSubPrograms", modern);
+                            if (modern && partial)
+                                EditorGUILayout.HelpBox("Includes inferred stage pairs and partial keyword sets. Review ValidationPlan.json before use.", MessageType.Info);
+                        }
                     }
                 }
                 EditorGUI.BeginChangeCheck();
@@ -521,6 +527,7 @@ namespace ShaderReforge.Editor
             }
             if (exportProject) args.Append(" --export-project ").Append(Quote(Path.GetDirectoryName(Application.dataPath)));
             if (exportProject && partial) args.Append(" --observed-sparse");
+            if (exportProject && modern && !legacyExport) args.Append(" --modern");
             if (exportProject && legacyExport) args.Append(" --legacy-export");
             if (job.shaders == null)
             {

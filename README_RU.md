@@ -1,18 +1,46 @@
-# ShaderReforge
+# ShaderReforge 0.7.0-preview-public.8
 
-**From bytecode to source.**  
-**0.7.0-preview-public.7** · Unity 2022.3.22f1 · Python 3.10+
+Редактор Unity и консольный декомпилятор DXBC под [OSL-3.0](LICENSE). [Атрибуция](THIRD_PARTY_NOTICES.md) сохранена. Проверенный профиль современного экспорта — Unity 2022.3.22f1, Windows x64, D3D11, Built-in RP.
 
-Откройте **Tools → ShaderReforge**. Выберите **Open File**, **Open Folder** или перетащите входы в окно. Программа определяет формат по заголовку. Раскройте контейнер и сериализованный файл для поиска объектов и просмотра форматов GPU-программ.
+## Установка
 
-Используйте **Decompile Selected** или **Decompile All**. Два фильтра над кнопками включены по умолчанию и сохраняются в EditorPrefs. Они исключают известные имена стандартных шейдеров Unity и пространство имён Hidden/PostProcessing только при Decompile All. Совпадение имени не доказывает идентичность оригиналу Unity. При выборочном запуске программа добавляет однозначные зависимости `UsePass` и `Fallback`. Следующую выборку из того же контейнера можно добавить в существующий экспорт. Новые файлы появляются отдельной группой, ранее экспортированные файлы и правки сохраняются.
+1. Установите Python 3.10 или новее. Штатный анализ использует стандартную библиотеку. UnityPy и внешние инструменты необязательны.
+2. В отдельном проекте импортируйте все элементы UnityPackage через **Assets → Import Package → Custom Package**. Исходная поставка содержит те же файлы в `Assets/ShaderReforge` и соседний `.meta`.
+3. Откройте **Tools → ShaderReforge**. В разделе **Python and export options** укажите интерпретатор, если автоматический поиск его не нашёл. Выберите новый каталог анализа.
+4. Откройте файл или папку и выберите **Decompile Selected** либо **Decompile All**. Два включённых фильтра имён относятся только к **Decompile All**. Явная выборка учитывает однозначные зависимости.
 
-По умолчанию новые файлы находятся в `Assets/RecoveredShaders`, а имена шейдеров начинаются с `Recovered/<хеш входа>/`. Режим совместимости сохраняет прежний путь и имена. Backend декомпиляции работает с DXBC.
+Для PlayerSubPrograms включите **Create recovered shaders in Assets**, выключите старые пути и включите **Reconstruct Unity 2022.3.22f1 D3D11 PlayerSubPrograms**. По умолчанию новая реконструкция выключена. **Include partial keyword variants** дополнительно разрешает неполные наборы ключей, выводимые пары стадий и зависимости от точных проходов таких шейдеров.
 
-[Установка](INSTALL.md) · [Миграция](MIGRATION.md) · [Форматы](SUPPORTED_FORMATS.md) · [Происхождение](THIRD_PARTY_NOTICES.md) · [Изменения](CHANGELOG.md)
+## Команды из корня Source ZIP
 
-## Лицензия
+Задайте `$bundle` как полный путь к своему входу, `$project` как путь к отдельному существующему проекту Unity. Каталоги вывода должны быть новыми. Эти команды оставят оба варианта экспорта вне проекта.
 
-Copyright © 2026 akronman1 (оригинальные компоненты ShaderReforge).
+```powershell
+$core = 'Assets/ShaderReforge/Core'
+python "$core/shaderreforge.py" --version
+python "$core/shaderreforge.py" $bundle -o analysis
+python "$core/project_export.py" analysis $project --modern --stage-export strict
+python "$core/project_export.py" analysis $project --modern --observed-sparse --stage-export expanded
+```
 
-Licensed under the Open Software License version 3.0 ([OSL-3.0](LICENSE)). Перед использованием или распространением ознакомьтесь с условиями лицензии и явно примите их. Сведения о происхождении и сторонних компонентах приведены в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Лицензия программы не распространяется автоматически на входные ресурсы и восстановленные шейдеры только вследствие их обработки ShaderReforge.
+Для прямого экспорта в Unity выполните отдельно
+
+```powershell
+python "$core/shaderreforge.py" $bundle -o analysis-new --modern --observed-sparse --export-project $project
+```
+
+Результат находится в `Assets/RecoveredShaders/<первые 12 цифр SHA-256>/`. Повторный запуск сохраняет ранее опубликованные шейдеры и добавляет новые в `Batch-*`. Для сравнения версий используйте свежий анализ и отдельный проект или `--stage-export` вне анализа, Assets и Packages. Старый `--experimental-modern` оставлен для промежуточного экспорта. `--legacy-export` несовместим с `--modern`.
+
+## Как читать результат
+
+| Статус в ExportReport.json | Что проверять |
+|---|---|
+| DESKTOP_CANDIDATE | Сформирован план без расширений. Нужна проверка на целевой сцене. |
+| OBSERVED_ONLY_CANDIDATE | Сохранены доступные состояния. Пропуски перечислены в SparseCoverage.json. |
+| INFERRED_STAGE_CANDIDATE | В ValidationPlan.json метка inferredPair выделяет сочетания, полученные по общим ключам и интерфейсам стадий. |
+| RESEARCH_DEPENDENCY_CANDIDATE | Используется проверенный по плану именованный проход шейдера с выводимыми парами в других проходах. |
+| BLOCKED | Смотрите BlockerDiagnostics.json. |
+
+Сохраните служебные файлы рядом с `Recovered.shader` и Editor-часть пакета. Для неизменённых современных частичных результатов фильтр сборки D3D исключает раздельные состояния совместно встречавшихся локальных ключей. Защитный `#error` остаётся для отсутствующих веток. После редактирования шейдера фильтр перестаёт действовать. На отсутствующие сочетания при выполнении полагаться нельзя. `runtimeQualification: NOT_RUN` отражает состояние в момент экспорта. Проверка в Unity выполняется отдельно.
+
+[Отчёт и ограничения](TEST_REPORT_RU.md) · [Локальная квалификация](CODEX_TASK.md) · [Формат](BINARY_FORMAT.md) · [Миграция](MIGRATION.md)
