@@ -9,7 +9,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-RELEASE='0.7.0-preview-public.9-dev.1-resultsui-hotfix.1'
+RELEASE='0.7.0-preview-public.9'
 NAME='ShaderReforge_'+RELEASE
 PREFIX='Assets/ShaderReforge'
 GUID=re.compile(rb'(?m)^guid: ([0-9a-f]{32})\r?$')
@@ -91,9 +91,8 @@ def main():
     pack=dist/(NAME+'.unitypackage')
     unity_package(pack,assets,guids)
     source=dist/(NAME+'_Source.zip')
-    documents=[*root.glob('*.md'),root/'PUBLIC8_VALIDATION.json',root/'PUBLIC9_SOURCE_PROBE_VALIDATION.json']
+    documents=[*root.glob('*.md'),*root.glob('docs/**/*.md'),*root.glob('docs/**/*.json')]
     extra=[*documents,root/'LICENSE',root/'.gitignore',root/'PACKAGE_MANIFEST.json',
-           *root.glob('docs/history/*.md'),
            *root.glob('tests/*.py'),*root.glob('tools/*.py'),*root.glob('tools/*.cs'),*root.glob('tools/*.txt'),
            root/'tools/Properties.shader',root/'tools/Scopes.shader']
     if any(Path(p).suffix not in TEXT_FILES for p in assets):
@@ -111,11 +110,13 @@ def main():
     base['archives']={path.name:describe(path.read_bytes()) for path in (pack,source)}
     (dist/'PACKAGE_MANIFEST.json').write_text(json.dumps(base,indent=2,sort_keys=True)+'\n',encoding='utf-8',newline='\n')
     for doc in documents:
-        (dist/doc.name).write_bytes(canonical(doc))
+        target=dist/doc.relative_to(root)
+        target.parent.mkdir(parents=True,exist_ok=True)
+        target.write_bytes(canonical(doc))
     (dist/'LICENSE').write_bytes(canonical(root/'LICENSE'))
     checksums=dist/'SHA256SUMS.txt'
-    checksums.write_text(''.join(f"{describe(path.read_bytes())['sha256']}  {path.name}\n"
-                               for path in sorted(dist.iterdir()) if path.is_file() and path!=checksums),
+    checksums.write_text(''.join(f"{describe(path.read_bytes())['sha256']}  {path.relative_to(dist).as_posix()}\n"
+                               for path in sorted(dist.rglob('*')) if path.is_file() and path!=checksums),
                          encoding='utf-8',newline='\n')
     print(f'{len(assets)} Unity paths, {len(guids)} GUIDs and two verified archives')
 

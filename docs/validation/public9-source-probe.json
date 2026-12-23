@@ -82,7 +82,7 @@
   },
   "full_night_inventory": {
     "reader": "native",
-    "source_root": "/mnt/data/World-5-Pyatyorochka-noch-Asset-.file_9b6c256b-1bbb-45de-99bf-1ed01e31cb4a.191.vrcw",
+    "source_root": "<local-validation-input>",
     "file_status": {
       "PARTIAL": 1
     },

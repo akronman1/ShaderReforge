@@ -1,12 +1,12 @@
 # Changelog
 
-## 0.7.0-preview-public.9-dev.1 + Results UI Hotfix 1
+## 0.7.0-preview-public.9
 
 - Adds the opt-in source probe for Unity 2022.3 patch sources, with exact embedded schema matching, DXBC SHA-256 inventory, provenance and explicit diagnostics.
 - Adds separate inventory of Shader and ComputeShader objects; compute reconstruction is not qualified.
 - Includes Results UI: recovery status totals, search, filters, diagnostics and report links (RU/EN). Hotfix 1 normalizes missing and invalid report paths when reopening the dashboard.
 - Maintainer confirmed local KF3 shader recovery. This is still a preview; complete binary coverage and GPU equivalence are not asserted.
-- Moves the historical public.7 licensing refresh note to [docs/history](docs/history/public7-licensing-update.md). OSL-3.0 and third-party notices are unchanged.
+- Consolidates documentation for public distribution. OSL-3.0 and third-party notices are unchanged.
 
 ## 0.7.0-preview-public.8
 
@@ -14,7 +14,7 @@
 - Maps 60 measured inline sampler codes, including 1622, and preserves their explicit sampler slots.
 - Keeps dependent toggles distinct, records partial coverage and filters unsupported split states in eligible D3D builds. Marks inferred VS/PS combinations and exact UsePass dependencies separately.
 - Restores paired ordinary and instanced properties, ShaderLab flags and Integer defaults. Rebuilds modern HLSL from verified DXBC, bounds split array reads and shares identical sections.
-- Includes large LZMA handling from the development series, synthetic probes, Unity stage validation and a deterministic release builder. See the [validation report](TEST_REPORT_RU.md) for limits.
+- Includes large LZMA handling from the development series, synthetic probes, Unity stage validation and a deterministic release builder. See the [validation notes](docs/REFERENCE.md#validation) for limits.
 
 ## 0.7.0-preview-public.7
 
@@ -28,7 +28,7 @@
 
 - Restored independent, persistent Editor toggles to exclude known Unity built-in shader names and Hidden/PostProcessing shaders from Decompile All. Both default to enabled. Explicit selections and their dependencies retain the previous behavior.
 - Added four exact known built-in names, including the legacy additive-soft particle shader and its older name. Modified Standard shader names remain eligible.
-- Updated CLI version and package documentation. The report schema version remains unchanged. The public.5 PACKAGE_MANIFEST.json and TEST_REPORT_RU.md describe the historical public.5 distribution, not public.6.
+- Updated CLI version and package documentation. The report schema version remains unchanged. Historical manifests and reports apply only to the versions they describe.
 
 ## 0.7.0-preview-public.5
 

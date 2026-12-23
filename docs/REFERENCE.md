@@ -1,0 +1,120 @@
+# Technical reference
+
+## Supported formats
+
+| Input | Open / list internal files | Object index and metadata | GPU payload access | HLSL / ShaderLab |
+|---|---|---|---|---|
+| UnityFS v6–8, embedded TypeTree | Native | Native for SerializedFile 17, 21 and 22 | Native for readable shader wrappers | DXBC with supported bindings |
+| Standalone SerializedFile 17, 21, 22 | Native | Native with embedded TypeTree | Same shader wrappers as UnityFS | Same DXBC backend |
+| Stripped TypeTree | Native for supported envelopes | Native IDs and class table. Optional UnityPy for names and fields when its type database matches | Via UnityPy on matching layouts | DXBC, subject to the same binding rules |
+| UnityRaw v1–5 / UnityWeb v1–5 | Optional reader path. Implemented envelope range, fixture-tested on v3 | UnityPy on recognized serialized entries | Via UnityPy if layout is recognized | DXBC if bindings are supported |
+| UnityRaw/UnityWeb v6, UnityArchive, encrypted or unknown envelopes | No | No | No | No |
+| Other serialized revisions 9–22 | Header detection | UnityPy where supported, coverage depends on revision and class | Layout-dependent | DXBC if bindings are supported |
+| `.assets`, CAB names, custom suffix, no suffix | Same as the detected container or serialized header | Same as detected format | Same as detected format | Same as detected format |
+
+UnityFS block modes are None, LZMA, LZ4 and LZ4HC. The native reader limits input and the declared expanded bundle to 2 GiB and uses a memory map with selective block reads. It also bounds metadata, blocks, object decoding and table counts. A large LZMA block may cover the whole input, and that block is decoded as a unit. The optional reader accepts up to 256 MiB of input and expanded bundle data. Legacy UnityRaw/UnityWeb envelopes are read as one stream. Internal names are display labels and identifiers. The browser does not extract them to disk.
+
+| GPU format | Browser recognition | Decompilation |
+|---|---|---|
+| DXBC | Bounded container and SHDR/SHEX token header | Native DXBC backend. Existing rules gate ShaderLab generation |
+| DXIL | Bounded DXIL program and bitcode headers in a DirectX container | No |
+| SPIR-V | SPIR-V header and instruction framing or bounded Unity Vulkan SMOL-V stage extents | No |
+| GLSL / GLES | Source text with recognized directives. GLES syntax or Unity GPU type distinguishes ES | No |
+| Metal | MTLB header with declared file and section bounds or recognizable Metal source | No |
+| Unknown | Unrecognized data or unsupported program wrapper | No |
+
+Opening or indexing an asset does not invoke decompilation. GPU classification reads one shader on request. The browser reads external references as identifiers and does not import referenced assets or execute scripts from inputs. Modern player-specific parameter layouts can be browsed and classified even where the existing variant binder cannot generate ShaderLab. Bundle build target is displayed as metadata and is not the backend selector.
+
+[Unity Shader Import settings](https://docs.unity.cn/Manual/class-ShaderImporter.html) · [SMOL-V format](https://github.com/aras-p/smol-v)
+
+## Reader limits
+
+The native reader bounds serialized metadata ranges. Per-file limits include 200,000 TypeTree nodes and 500,000 object index entries. Each object has quotas for aggregate values, estimated Python allocation, captured bytes and nesting. Packed byte arrays have a separate payload budget. The optional UnityPy reader uses the same object decoder. Supported native revisions are preflighted before UnityPy indexes them.
+
+The shader reader limits segment counts, expanded segment bytes and cumulative record bytes per shader. DXBC IR has token, instruction and signature quotas. A recognized GPU header indicates a structurally plausible payload. Raw SMOL-V streams expose a decoded size in their header. The Unity Vulkan wrapper additionally identifies the bounds of each encoded stage.
+
+[DXIL header](https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DxilContainer/DxilContainer.h) · [SPIR-V binary format](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#_physical_layout_of_a_spir_v_module_and_instruction) · [Metal library format observations](https://github.com/YuAo/MetalLibraryArchive)
+
+## PlayerSubPrograms
+
+Opt in with `--modern` for the [measured parameter layout](#observed-parameter-format). Qualification covers Unity 2022.3.22f1, StandaloneWindows64, Built-in RP, D3D11 VS and PS. A successful browser classification or analysis does not imply exportability. The normal modern planner requires complete coverage. With `--observed-sparse`, separate statuses distinguish partial coverage, inferred stage pairs and exact named-pass dependencies. Unsupported layouts and unknown sampler states remain blocked.
+
+## Lighting keyword domains
+
+The default exporter only uses lighting shortcuts with measured Editor keyword inventories for Windows D3D11, Unity 2022.3.22f1, Built-in RP. The exporter checks the complete set of observed stage pairs and rejects ambiguous bindings. Legacy export keeps previous namespace and planner behavior for regression and existing projects. Observed-only export continues to reject extra combinations at compile time. If the built-in shader filter is disabled, extremely large Standard metadata can exceed the existing decode budget.
+
+## Newer source versions
+
+The source probe is an opt-in CLI path for final Unity 2022.3 patch releases. It inventories unmodified DXBC, records source-file/object/variant provenance and stages candidate ShaderLab outside Unity. It does not change Unity version headers. Example (run from the repository root; choose fresh output directories outside the input tree):
+
+```powershell
+python tools/source_probe.py test "path/to/input" "path/to/probe-output" --collect-schemas --store-dxbc
+python tools/source_probe.py inventory "path/to/corpus" "path/to/inventory-output" --additional-root "path/to/extra-inputs" --schema-cache "path/to/probe-output/schemas/schemas.json" --store-dxbc
+```
+
+Optional: `--expected-names-file`, `--required-names-file`, `--expect-shader-names`, `--input-list`, `--reference` (requires UnityPy), or `--reader unitypy`. Run `python tools/source_probe.py --help` for current options. The inventory stores hashes and references in SQLite, emits diagnostics and a greedy binary-coverage report; it does not prove that unresolved objects or streams are covered. ComputeShader inventory is separate; reconstruction as .compute is not qualified. The native reader requires exact embedded schema matches for stripped objects; unsupported layouts fail explicitly.
+
+Exit codes: 0 = offline test conditions met; 1 = incomplete or blocked result; 2 = tool error. A candidate is not a GPU-equivalence guarantee. Compile and compare in an isolated Unity project with `tools/check_stages.py` and `tools/verify_stages.py` as applicable.
+
+
+### Архитектура и ограничения
+
+- UnityFS 6/7/8 и native SerializedFile 17/21/22 уже были поддержаны. Чтение по сигнатуре, а не расширению. Старый FACS Universal и текущий ShaderReforge используют Python-ядро; C# — интеграция Unity Editor. Новый код переиспользует ядро, не запускает AssetBundle.LoadFromFile и не требует обновлять редактор.
+- В public.8 проверка `modern_bindings.build` жестко ограничивала исходную версию 2022.3.22f1; `shader_decompiler.run` даже не вызывал квалификатор для других версий. Новый `--probe-modern-source` разрешает **попытку** проверенного формата для финальных patch-релизов 2022.3.xfy. Не изменяет исходные заголовки. Сохраняются проверки параметрического заголовка 202012090, групп, масок, ключей, реальных DXBC-деклараций, типов ресурсов, диапазонов и SHA-256. Многоплатформенные современные таблицы, иные форматы и неизвестные типы остаются блокировками.
+- `UNITY_2022_3_D3D11_SCHEMA_MATCH_SOURCE_UNVALIDATED` — совпадение структуры, не доказательство семантики исходной версии. Маппинг семплеров и флагов исходного patch-релиза отмечен как непроверенный. Автоматический экспорт в Assets для этой квалификации запрещен. Существующий профиль 2022.3.22f1 сохранен.
+- Реестр native-схем `schemas.json` строится только из реально встроенных type trees. Ключ: serialized format, точная Unity-версия, build target, endian, Class ID, stripped type flag, script index, 128-битный type hash. Конфликтующий ключ исключается. Неполные объекты не принимаются; совпадение схемы и полное потребление байтов проверяются. При отсутствии точной встроенной схемы — явный отказ или отдельный необязательный UnityPy fallback. UnityPy не требуется для native режима.
+- `tools/source_probe.py`: SQLite-учет всех исходных контейнеров, объектов Shader (48) и ComputeShader (72), Path ID, SHA-256 входа, shader program slot, blob index, segment, raw entry hash, DXBC hash, pass/stage/variant, keyword indices, параметрические ссылки. Код сохраняется в CAS по SHA-256 с проверкой исходного диапазона. Для ComputeShader извлекаются только валидные CS DXBC из явных полей `code` / `m_Code`; сериализованные сведения о kernel/вариантной карте сохраняются, но их семантика и восстановление .compute не квалифицированы. Статусы отдельно.
+- Bundle-ресурсы и внешние `.resS` / `.resource` не принимаются за Shader по расширению. Сопутствующие потоки перечисляются/учитываются и не модифицируются. Автоматическое разрешение внешних shader program streams пока не реализовано, так как не наблюдалось соответствующей схемы. Не выдавать учет потоков за полноценное извлечение из внешних ссылок.
+- Greedy set cover покрывает все **обнаруженные** SHA-256, не просто имена. Не гарантирует математический минимум; не может доказать покрытие неразобранных файлов/программ. Все частичные результаты и блокировки остаются в БД/отчетах.
+
+## Migration
+For public.5, public.6 or public.7, import the current package over Assets/ShaderReforge. Back up local edits to the tool first. Existing recovered assets stay where they are.
+
+Use a fresh analysis to capture the new property and binding metadata. Existing published shaders are preserved on repeated exports. Compare regenerated shaders in an isolated project. For public.3 and public.4 follow these steps.
+
+1. Close Unity and back up the project.
+2. Move the old standalone folder and its adjacent .meta together to a backup outside Assets and Packages. Use `Assets/FACSShaderDecompiler` for FACS Shader Decompiler public.3 or `Assets/UnityShaderDecompiler` for Unity Shader Decompiler public.4. Back up any personal files or edits inside the old product folder before importing.
+3. Open Unity, wait for the Editor to finish refreshing the previous installation, import the current package and open **Tools → ShaderReforge**. The package uses the same asset GUIDs for the existing standalone files and folders.
+4. In **Python and export options**, verify the interpreter and external backend. On first open ShaderReforge reads the most recent available standalone preferences.
+
+For the integrated public.2 FACS Shader Decompiler, use its installation manifest to identify the decompiler files. The public.2 installation manifest is at `FACS_ShaderDecompiler_Install/manifest.json`. Back up only the four decompiler-owned Editor scripts listed there and their .meta files: `FACSShaderDecompilerWindow.cs`, `FACSLongEnumDrawer.cs`, `FACSShaderValidation.cs` and `FACSShaderVariantValidation.cs`. Leave original FACS Utilities files and any pre-existing files in their package.
+
+Keep existing scenes, materials, caches, recovered shaders and .meta files. The `FACSLongEnum` ShaderLab drawer and HLSL symbols used in earlier exports retain their identifiers. Choose **Use legacy export paths and shader names** if new recoveries should continue under `Assets/FACSRecoveredShaders` and `FACS/Recovered/…`.
+
+For rollback, close Unity, move `Assets/ShaderReforge` and its .meta outside Assets and restore the old directory and .meta to their former paths.
+
+## Observed parameter format
+
+Unity 2022.3.22f1 Windows D3D11.
+
+Independent reconstruction from the supplied night-world sample, not a general Unity format specification. Integers are signed little-endian 32-bit; names are length-prefixed ASCII with 4-byte alignment.
+
+- Header: `202012090`, constant-buffer count.
+- Each buffer: name, byte extent, member count, members, structure count, structures. An empty-name zero-size buffer with zero members is a sentinel; other empty-name layouts are rejected.
+- Member: name, type, rows, columns, matrix flag, array count (0 for scalar/nonarray), byte offset. Observed type 0 float, type 1 int. Matrix 4x4; vector one row.
+- Structure: name, byte offset, array count, stride, member count, member records.
+- Resource count follows buffers. Each record: name, kind, slot, value. Kind 0 texture has additional dimension word (4/6/8/10 correspond to observed 2D/3D/Cube/2DArray); value is sampler slot (-1 = none). Kind 1 CB has zero value. Kind 4 unnamed inline sampler retains raw state integer; exporter must independently qualify it.
+- `m_PlayerSubPrograms[3][i]` pairs with `m_ParameterBlobIndices[3][i]` in the same pass/stage. Actual program header GPU type and wrapper keywords must match the metadata. `m_KeywordNames` (shader-level) is separate from pass `m_NameIndices` (resource names).
+- CommonParameters are resolved through the pass resource name table. The per-variant blob CB size is authoritative; merged fields must fit and not overlap. The source common CB size can differ.
+- Verify exact CB, SRV and sampler declaration slot sets, CB declared register extents, texture dimensions, DXBC stage/profile and hashes. No invented parameter names. See the validation section below for the scope of runtime checks.
+
+## Scope and stage domains
+
+On this profile, a synthetic bundle and Editor LocalKeyword.isOverridable match m_KeywordFlags 0 (overridable) and 1 (local). Other values or conflicting scopes fail. The VS and PS masks determine which keys can vary in each stage. A missing observed state alone does not establish that a key is stage-private. The optional extended planner joins only compatible projections on shared keys, checks DXBC signatures, component types and masks, and records inferredPair on inferred combinations. A mandatory stage-private enum needs a valid opposite-stage branch even when none of its values is defined there. Such a branch requires invariant opposite-stage output in the plan.
+
+Two separate toggles can have equal columns after stripping. Preserve both material keywords, report missing combinations and keep the compile guard. The Editor build filter only handles coupled local toggles present in every program of an unchanged, explicitly partial modern candidate with a matching plan and coverage file. Its effect is restricted to D3D in this Unity version.
+
+## Sampler and buffer evidence
+
+The 60 measured states are an exact lookup over f + 84w + 512a. In order from zero, f selects Point, Linear or Trilinear, w selects Repeat, Clamp, Mirror or MirrorOnce on all axes, and a selects omitted, Aniso2, Aniso4, Aniso8 or Aniso16. This covers no other combinations of bits. State 1622 equals 2 + 84 + 1536. A conflicting RDEF, duplicate slot, overlap with texture samplers or unknown code blocks the modern export. Emit explicit register(sN) for inline samplers.
+
+Named matrix-containing buffers preserve identity and offsets even when some variants omit a member. Split arrays in $Globals are read only inside their register ranges. The local upper bound inside each range makes the index legal for FXC. Instance indexing retains the actual instance ID. For ShaderLab Integer defaults preserve the original four bytes instead of numerically converting the serialized float value.
+
+Unsupported versions/platforms, ambiguous groups, unsupported resource kinds, missing files, bad hashes, overlaps and inconsistent indices fail closed.
+
+## Validation
+
+- The public.8 baseline was tested on Unity 2022.3.22f1, Windows D3D11, Built-in RP: 37/37 shader imports, 341/341 property checks and 2,460/2,460 GPU-stage compilation requests. 144 stage combinations remained inferred, and whole-scene visual equivalence was not established.
+- The public.9 source probe was regression-tested against earlier exports, with 37/37 and 11/11 reconstructed ShaderLab hashes matching. The maintainer subsequently confirmed local recovery from newer-version resources. Full binary coverage, compute semantics, external resource streams and independent visual/GPU equivalence across Unity versions are not established.
+- The integrated Results UI hotfix was reviewed and the package manifest and 62 Python tests were verified; Unity GUI was not rerun in the publication environment.
+- Source evidence is retained in [public.8 validation](validation/public8.json) and [public.9 development validation](validation/public9-source-probe.json). These are historical snapshots, not fresh measurements of this release; the local source-root path was redacted.

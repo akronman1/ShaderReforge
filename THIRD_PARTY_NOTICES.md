@@ -26,4 +26,4 @@ OSL-3.0 covers ShaderReforge itself. It does not automatically license the input
 
 ## dev.2 independent reference review
 
-Public RED_SIM repositories were consulted as external references for keyword declarations and layout investigation. See PUBLIC8_DEV2_REPORT.json for pinned revisions. No RED_SIM shader source, library, asset or runtime dependency is incorporated in this distribution. Original authorship and applicable upstream terms are unchanged.
+Public RED_SIM repositories were consulted as external references for keyword declarations and layout investigation. Reference revisions are documented in the historical public.8 validation materials retained in repository history. No RED_SIM shader source, library, asset or runtime dependency is incorporated in this distribution. Original authorship and applicable upstream terms are unchanged.

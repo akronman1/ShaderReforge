@@ -226,8 +226,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/shader_decompiler.py",
-      "sha256": "8297a3264af3cb01eb8412b693307314e24eb06cdd6510dafd748a2793f5be96",
-      "size": 25496
+      "sha256": "ed71ccc2881ea0c255f91c2778d8bb519bd66afeedf3976ab8bdbfd2da131cdf",
+      "size": 25484
     },
     {
       "path": "Assets/ShaderReforge/Core/shader_decompiler.py.meta",
@@ -372,6 +372,6 @@
   ],
   "product": "ShaderReforge",
   "productRoot": "Assets/ShaderReforge",
-  "release": "0.7.0-preview-public.9-dev.1-resultsui-hotfix.1",
+  "release": "0.7.0-preview-public.9",
   "unity": "2022.3.22f1"
 }

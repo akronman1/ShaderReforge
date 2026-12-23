@@ -128,7 +128,7 @@ def run(args):
     explicit=bool(chosen or args.shader_name)
     if explicit:
         report['shader_catalog'],included=selection_closure(reader(src),chosen,lambda name:name in args.shader_name,shader_folder)
-    if getattr(args,'probe_modern_source',False):report['source_probe']={'build':'0.7.0-preview-public.9-dev.1','policy':'2022.3 patch-family structural checks only','runtimeQualification':'NOT_RUN'}
+    if getattr(args,'probe_modern_source',False):report['source_probe']={'build':'0.7.0-preview-public.9','policy':'2022.3 patch-family structural checks only','runtimeQualification':'NOT_RUN'}
     if schemas is not None:report['schema_cache']={'sha256':file_sha(Path(args.schema_cache)),'exact_type_hash_only':True,'schema_count':len(schemas.rows)}
     located=set()
     by_hash={};shader_count=material_count=discovered_shaders=0;decomp_attempts=0
@@ -248,7 +248,7 @@ def run(args):
 
 def main(argv=None):
     p=argparse.ArgumentParser(prog='shaderreforge',description=__doc__)
-    p.add_argument('--version',action='version',version='ShaderReforge 0.7.0-preview-public.9-dev.1 (source probe)' )
+    p.add_argument('--version',action='version',version='ShaderReforge 0.7.0-preview-public.9 (source probe)' )
     p.add_argument('bundle')
     p.add_argument('-o','--output',required=True)
     p.add_argument('--reader',choices=('native','unitypy'),default='native')
