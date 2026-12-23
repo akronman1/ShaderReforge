@@ -1,6 +1,6 @@
 {
   "build": "0.7.0-preview-public.9-dev.1",
-  "status": "RESEARCH_BUILD_READY_KF3_INPUT_BLOCKED",
+  "status": "RESEARCH_BUILD_READY_WITH_LIMITATIONS",
   "base_archive_sha256": "a7b73e60ef822563b56c4e503ffed97b2c5576536dd58fff54c3d266e1eabc4e",
   "tests": {
     "total": 62,
@@ -198,7 +198,6 @@
     "errors": 0
   },
   "blocked": [
-    "No original KF3 resources in this environment",
     "No Unity editor here",
     "UnityPy independent reference not executed here",
     "Shader Fes 2021 original VRCW unavailable",

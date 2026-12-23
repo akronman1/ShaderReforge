@@ -1,9 +1,0 @@
-PRD/FriendsShader
-PRD/EyeBall
-PRD/Cheek
-PRD/Stage
-PRD/Sky
-PRD/CeruleanShader
-PRD/Particles/Alpha Blended (Bloom)
-PRD/Particles/Additive (Bloom)
-PRD/Pattern_Blend (Bloom)

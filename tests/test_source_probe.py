@@ -1,4 +1,4 @@
-"""Synthetic source-schema probes. These are not measurements of KF3 or Unity."""
+"""Synthetic source-schema probes."""
 import hashlib,json,sqlite3,struct,sys,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch

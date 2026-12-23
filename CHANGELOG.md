@@ -16,7 +16,6 @@
 - Adds the opt-in source probe for Unity 2022.3 patch sources, with exact embedded schema matching, DXBC SHA-256 inventory, provenance and explicit diagnostics.
 - Adds separate inventory of Shader and ComputeShader objects; compute reconstruction is not qualified.
 - Includes Results UI: recovery status totals, search, filters, diagnostics and report links (RU/EN). Hotfix 1 normalizes missing and invalid report paths when reopening the dashboard.
-- Maintainer confirmed local KF3 shader recovery. This is still a preview; complete binary coverage and GPU equivalence are not asserted.
 - Consolidates documentation for public distribution. OSL-3.0 and third-party notices are unchanged.
 
 ## 0.7.0-preview-public.8
