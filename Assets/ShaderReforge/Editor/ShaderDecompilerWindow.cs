@@ -556,9 +556,20 @@ namespace ShaderReforge.Editor
         {
             string project = Path.GetDirectoryName(Application.dataPath);
             string editor = AssetDatabase.GetAssetPath(MonoScript.FromScriptableObject(this));
-            string core = Path.GetFullPath(Path.Combine(project, Path.GetDirectoryName(editor), "../Core"));
+            if (string.IsNullOrEmpty(editor))
+                throw new FileNotFoundException("Cannot locate the ShaderReforge Editor script.");
+            // A Git/registry UPM installation uses a virtual Packages path.
+            // PackageInfo resolves it to the actual (possibly read-only) cache directory.
+            var package = UnityEditor.PackageManager.PackageInfo.FindForAssetPath(editor);
+            string core;
+            if (package != null && !string.IsNullOrEmpty(package.resolvedPath))
+                core = Path.GetFullPath(Path.Combine(package.resolvedPath, "Core"));
+            else if (editor.StartsWith("Assets/", StringComparison.Ordinal))
+                core = Path.GetFullPath(Path.Combine(project, Path.GetDirectoryName(editor), "../Core"));
+            else
+                throw new DirectoryNotFoundException("Cannot resolve the ShaderReforge package path: " + editor);
             string entry = Path.Combine(core, script);
-            if (!File.Exists(entry)) throw new FileNotFoundException("The Python core is missing. Reimport the package.");
+            if (!File.Exists(entry)) throw new FileNotFoundException("The Python core is missing. Reinstall ShaderReforge.", entry);
             if (pythonSetting != python || string.IsNullOrEmpty(resolvedPython))
             {
                 resolvedPython = FindPython();

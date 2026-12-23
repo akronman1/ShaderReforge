@@ -15,6 +15,19 @@ The default export uses `Assets/RecoveredShaders` and `Recovered/<input hash>/�
 
 For Unity 2022.3.22f1 Win64 D3D11 PlayerSubPrograms, enable **Reconstruct Unity 2022.3.22f1 D3D11 PlayerSubPrograms** under **Python and export options** or use `--modern`. Start with a new project for comparisons. **Include partial keyword variants** (`--observed-sparse`) also allows explicitly marked inferred stage pairs and exact UsePass dependencies. Review `ExportReport.json`, `ValidationPlan.json` and any `SparseCoverage.json`. Compilation alone cannot establish equivalence to the original scene.
 
+## Install from Unity Package Manager
+
+1. Install Git (available on PATH) and Python 3.10+.
+2. Remove an existing manual installation from `Assets/ShaderReforge` (back up local edits first; leave recovered assets intact).
+3. In Unity 2022.3, open **Window → Package Manager → + → Add package from git URL…**.
+4. Paste:
+
+```text
+https://github.com/akronman1/ShaderReforge.git?path=/Assets/ShaderReforge
+```
+
+Open **Tools → ShaderReforge** after Unity finishes importing. Git authentication is required while the repository is private. The package uses the actual UPM resolved path for the Python backend; analysis and recovered files remain outside the package cache. Do not install the Git package and UnityPackage simultaneously.
+
 ## Installation and CLI
 
 1. Use Unity 2022.3.22f1 on Windows with D3D11, Built-in RP and Python 3.10 or later.

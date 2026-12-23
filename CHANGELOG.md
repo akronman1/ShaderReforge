@@ -2,6 +2,8 @@
 
 ## 0.7.0-preview-public.9
 
+- Adds Unity Package Manager Git installation via the package subfolder and resolves the Python backend through PackageInfo for cached/embedded packages. The UnityPackage installation remains available.
+
 - Adds the opt-in source probe for Unity 2022.3 patch sources, with exact embedded schema matching, DXBC SHA-256 inventory, provenance and explicit diagnostics.
 - Adds separate inventory of Shader and ComputeShader objects; compute reconstruction is not qualified.
 - Includes Results UI: recovery status totals, search, filters, diagnostics and report links (RU/EN). Hotfix 1 normalizes missing and invalid report paths when reopening the dashboard.
