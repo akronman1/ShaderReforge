@@ -1,4 +1,4 @@
-# Install ShaderReforge public.8
+# Install ShaderReforge public.9-dev.1 + Results UI Hotfix 1
 
 1. Use Unity 2022.3.22f1 on Windows with D3D11, Built-in RP and Python 3.10 or later.
 2. In a clean project choose **Assets → Import Package → Custom Package** and import all items. The Editor-only product installs to `Assets/ShaderReforge/`. Open **Tools → ShaderReforge**.
@@ -23,6 +23,8 @@ python asset_browser.py discover "path/to/folder"
 Choose **Reconstruct Unity 2022.3.22f1 D3D11 PlayerSubPrograms** for the measured modern profile. Keep legacy paths off. The strict mode requires a complete domain. **Include partial keyword variants** additionally permits sparse coverage, inferred pairs and dependencies on fully observed passes of inferred targets. Keep the validation files and Editor integration with these candidates for D3D builds. Missing combinations can trigger compile errors. Unity may choose a different available variant at runtime for stripped states. Use a separate project or a fresh staging directory outside Assets, Packages and the analysis to compare modes.
 
 The first batch has an `ExportReport.json` in the input hash directory. Later batches have their own `Batch-…/ExportReport.json`. Earlier shader files and Unity .meta files stay in place. A project-level lock serializes ShaderReforge exports. Its file can remain after the process exits, which releases the lock.
+
+The Results dashboard is included; use **Tools → ShaderReforge Results** to reopen reports. For newer Unity source versions, see [source-probe instructions (RU)](README_SOURCE_PROBE_RU.md); this is an opt-in CLI research path, not a change to the installed Editor target.
 
 For earlier releases, see [Migration](MIGRATION.md).
 

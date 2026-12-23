@@ -9,7 +9,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-RELEASE='0.7.0-preview-public.8'
+RELEASE='0.7.0-preview-public.9-dev.1-resultsui-hotfix.1'
 NAME='ShaderReforge_'+RELEASE
 PREFIX='Assets/ShaderReforge'
 GUID=re.compile(rb'(?m)^guid: ([0-9a-f]{32})\r?$')
@@ -91,9 +91,10 @@ def main():
     pack=dist/(NAME+'.unitypackage')
     unity_package(pack,assets,guids)
     source=dist/(NAME+'_Source.zip')
-    documents=[*root.glob('*.md'),root/'PUBLIC8_VALIDATION.json']
+    documents=[*root.glob('*.md'),root/'PUBLIC8_VALIDATION.json',root/'PUBLIC9_SOURCE_PROBE_VALIDATION.json']
     extra=[*documents,root/'LICENSE',root/'.gitignore',root/'PACKAGE_MANIFEST.json',
-           *root.glob('tests/*.py'),*root.glob('tools/*.py'),*root.glob('tools/*.cs'),
+           *root.glob('docs/history/*.md'),
+           *root.glob('tests/*.py'),*root.glob('tools/*.py'),*root.glob('tools/*.cs'),*root.glob('tools/*.txt'),
            root/'tools/Properties.shader',root/'tools/Scopes.shader']
     if any(Path(p).suffix not in TEXT_FILES for p in assets):
         raise ValueError('Unexpected asset in product directory')

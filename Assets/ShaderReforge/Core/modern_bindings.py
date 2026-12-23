@@ -10,6 +10,20 @@ from dxbc import analyze
 
 VERSION = 202012090
 QUALIFICATION = 'UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH'
+PROBE_QUALIFICATION = 'UNITY_2022_3_D3D11_SCHEMA_MATCH_SOURCE_UNVALIDATED'
+
+def source_qualification(unity, *, probe_source=False):
+    if unity == '2022.3.22f1':
+        return QUALIFICATION
+    # A patch family is only a hypothesis for testing the known binary schema.
+    # The complete structural and DXBC checks below remain mandatory.
+    if probe_source and isinstance(unity, str) and re.fullmatch(r'2022\.3\.[0-9]+f[0-9]+', unity):
+        return PROBE_QUALIFICATION
+    raise ValueError('unqualified modern source version: '+str(unity))
+
+def declaration_matched(row):
+    return row.get('modern_qualification') in (QUALIFICATION, PROBE_QUALIFICATION)
+
 GROUPS = ('m_VectorParams','m_MatrixParams','m_TextureParams','m_BufferParams',
           'm_ConstantBuffers','m_ConstantBufferBindings','m_UAVParams','m_Samplers')
 STAGES = {'progVertex':'vs','progFragment':'ps','progGeometry':'gs','progHull':'hs','progDomain':'ds'}
@@ -167,9 +181,10 @@ def keyword_data(parsed,sp):
     kw=[names[i] for i in ix];require(all(re.fullmatch('[A-Za-z_][A-Za-z0-9_]*',k) for k in kw),'invalid keyword name')
     return kw,{names[i]:int(flags[i]) for i in ix}
 
-def build(shader,entries,root,unity,platform):
+def build(shader,entries,root,unity,platform,*,probe_source=False):
     """Return one evidence row per actual serialized program reference."""
-    require(unity=='2022.3.22f1' and str(platform).rsplit('.',1)[-1] in ('5','19','StandaloneWindows','StandaloneWindows64') and shader['platforms']==[4],'unqualified modern source platform/version')
+    qualification=source_qualification(unity,probe_source=probe_source)
+    require(str(platform).rsplit('.',1)[-1] in ('5','19','StandaloneWindows','StandaloneWindows64') and shader['platforms']==[4],'unqualified modern source platform/slot layout')
     require(all(type(e['blob_index']) is int and e['blob_index']>=0 for e in entries),'invalid blob index')
     parsed=shader['m_ParsedForm'];by_index=unique(entries,lambda x:x['blob_index'],'blob index');cache={};param_cache={};out=[]
     def verified_bytes(entry,digest):
@@ -206,7 +221,8 @@ def build(shader,entries,root,unity,platform):
                         if (sha,e['file']) not in cache:cache[sha,e['file']]=declaration_inventory(analyze(verified_bytes(e,sha)))
                         verify_declarations(bindings,cache[sha,e['file']],stage)
                         require({15:'vs_4_0',16:'vs_5_0',17:'ps_4_0',18:'ps_5_0',19:'gs_4_0',20:'gs_5_0',21:'hs_5_0',22:'ds_5_0'}.get(typ)==cache[sha,e['file']][0],'GPU type/profile mismatch')
-                        v.update(bindings=bindings,binding_status='MATCHED',modern_qualification=QUALIFICATION,parameter_sha256=p['entry_sha256'])
+                        v.update(bindings=bindings,binding_status='MATCHED',modern_qualification=qualification,parameter_sha256=p['entry_sha256'])
+                        if qualification==PROBE_QUALIFICATION:v.update(source_unity_version=unity,source_semantics='UNVALIDATED')
                     except (ValueError,TypeError,KeyError,IndexError,OSError) as exc:v['reason']=str(exc)
                     out.append(v)
     return out

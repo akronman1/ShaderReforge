@@ -18,6 +18,7 @@ namespace ShaderReforge.Editor
         private readonly List<Input> inputs = new List<Input>();
         private readonly Queue<Job> jobs = new Queue<Job>();
         private readonly List<string> exports = new List<string>();
+        private readonly List<RecoveryDashboard.Location> dashboardReports = new List<RecoveryDashboard.Location>();
         private string output = "", python = "", external = "", search = "", inputFilter = "";
         private string log = "", result = "", activity = "", resolvedPython = "", pythonSetting;
         private string selectionFile, runOutput;
@@ -238,6 +239,7 @@ namespace ShaderReforge.Editor
                 using (new EditorGUI.DisabledScope(!hasExport))
                     if (GUILayout.Button("Open recovered shaders") && hasExport) EditorUtility.RevealInFinder(Path.GetDirectoryName(exports[0]));
             }
+            if (GUILayout.Button("Recovery results / Результаты восстановления")) RecoveryDashboard.Open();
             showLog = EditorGUILayout.Foldout(showLog, "Log", true);
             if (showLog)
             {
@@ -470,7 +472,7 @@ namespace ShaderReforge.Editor
         private void StartDecompile(bool all)
         {
             if (process != null) return;
-            result = ""; log = ""; exports.Clear(); completed = failures = 0;
+            result = ""; log = ""; exports.Clear(); dashboardReports.Clear(); completed = failures = 0;
             try
             {
                 var sources = inputs.Where(i => all ? i.format != "Unrecognized" : i.selected.Count > 0).ToArray();
@@ -511,7 +513,10 @@ namespace ShaderReforge.Editor
             if (jobs.Count == 0)
             {
                 result = $"Processed {completed} inputs   {failures} partial or failed   {exports.Count} project exports";
+                var reports = dashboardReports.ToArray();
+                if (reports.Length > 0) RecoveryDashboard.RememberRun(reports);
                 if (exports.Count > 0) EditorApplication.delayCall += () => AssetDatabase.Refresh();
+                if (reports.Length > 0) EditorApplication.delayCall += () => RecoveryDashboard.ShowRun(reports);
                 string project = Path.GetDirectoryName(Application.dataPath);
                 if (IsWithin(runOutput, Path.Combine(project, "ShaderReforgeAnalysis")))
                     output = NewOutput(project);
@@ -536,8 +541,15 @@ namespace ShaderReforge.Editor
             }
             if (job.fallback) args.Append(" --reader unitypy");
             if (external.Length > 0) args.Append(" --decompiler ").Append(Quote(Path.GetFullPath(external)));
+            int exportStart = exports.Count;
             StartProcess("shaderreforge.py", args.ToString(), $"Decompiling input {completed + 1}/{totalJobs}", false,
-                (exit, _) => { completed++; if (exit != 0) failures++; RunNext(); });
+                (exit, _) => {
+                    var exportPath = exports.Skip(exportStart).LastOrDefault();
+                    dashboardReports.Add(new RecoveryDashboard.Location { input = job.source,
+                        analysis = Path.Combine(job.destination, "report.json"),
+                        export = exportPath == null ? null : Path.Combine(exportPath, "ExportReport.json") });
+                    completed++; if (exit != 0) failures++; RunNext();
+                });
         }
 
         private void StartProcess(string script, string args, string label, bool json, Action<int, string> callback)

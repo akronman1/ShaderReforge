@@ -7,6 +7,7 @@ from variant_export import plan, directives, condition, inspect_domain, fog_snap
 from switch_lowering import lower_terminal_switches
 from dependency_graph import DependencyGraph, LEGACY_ALIASES, recovered_names
 from functools import lru_cache
+from modern_bindings import QUALIFICATION, PROBE_QUALIFICATION, declaration_matched
 from dxbc import analyze, full_precision_signature
 from lift2 import lift, operand, swizzle
 from lift import Unsupported
@@ -220,7 +221,7 @@ def custom_instance_layout(cb):
 def paired_custom_layouts(vv):
     candidates={}; ordinary={}; inconsistent=set()
     for v in vv:
-        if v.get('modern_qualification')!='UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH':continue
+        if not declaration_matched(v):continue
         for cb in v['bindings'].get('m_ConstantBuffers',[]):
             n=cb['resolved_name'];inst='INSTANCING_ON' in v.get('keywords_from_pass',[])
             if n.startswith('UnityInstancing_') and n not in ('UnityInstancing_PerDraw0','UnityInstancing_PerDraw1','UnityInstancing_PerDraw2','UnityInstancing_PerDraw3'):
@@ -363,7 +364,7 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
                 uniform_instancing_layout(cb);uniform_buffers.add(name)
                 if used_builtins is not None:used_builtins.add('FACSInstancingPerDraw0Uniform')
                 continue
-            if name!='UnityInstancing_PerDraw0' and variant.get('modern_qualification')=='UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH' and custom_layouts and custom_instancing is not None:
+            if name!='UnityInstancing_PerDraw0' and declaration_matched(variant) and custom_layouts and custom_instancing is not None:
                 suffix,stride,fields=custom_instance_layout(cb)
                 need(custom_layouts.get(suffix)==(stride,fields),'custom instancing layout lacks matching ordinary buffer')
                 need(suffix not in custom_instancing or custom_instancing[suffix]==fields,'conflicting custom instancing layout')
@@ -389,7 +390,7 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
             need(cb.get('m_Size')==112,'unsupported UnityProbeVolume size')
             seen={p['resolved_name']:p['m_Index'] for p in cb.get('m_MatrixParams',[])+cb.get('m_VectorParams',[])}
             need(all(n in PROBE_LAYOUT and PROBE_LAYOUT[n][0]==off for n,off in seen.items()),'unsupported UnityProbeVolume layout')
-        modern=variant.get('modern_qualification')=='UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH'
+        modern=declaration_matched(variant)
         user_buffer=name!='$Globals' and not name.startswith(('Unity','unity_','glstate_','UNITY_'))
         modern_matrix_buffer=modern and user_buffer and ((name,cb.get('m_Size')) in modern_matrix_layouts or any(p.get('m_ArraySize',0)>0 for p in cb.get('m_MatrixParams',[])))
         matched_custom_plain=modern and custom_layouts and name in custom_layouts
@@ -442,7 +443,7 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
                     k=(off%16)//4+i;need(slot[k] is None,'overlapping vector');slot[k]=('('+n+('.'+'xyzw'[i] if dim>1 else '')+' ? 1u : 0u)' if typ=='bool' else n+(f'[{j}]' if count else '')+('.'+'xyzw'[i] if dim>1 else ''))
     for b in bindings.get('m_ConstantBufferBindings',[]):
         i=b['m_Index'];n=b['resolved_name'];need(n in buffers and i not in names,'unresolved/duplicate constant buffer '+str(n));names[i]=buffers[n];bound_arrays[i]=array_ranges[n]
-        if n=='$Globals' and variant.get('modern_qualification')=='UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH':
+        if n=='$Globals' and declaration_matched(variant):
             split_globals.add(i)
         if n in instancing_buffers:bound_instancing.add(i)
         if n in uniform_buffers:bound_uniform.add(i)
@@ -756,7 +757,7 @@ def emit_variant_blocks(blocks,dynamic,fog_aliases,sections=None):
     return result if sum(len(x)+1 for x in result)<sum(len(x)+1 for x in legacy) else legacy
 
 
-def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_sparse=False,sparse_records=None,diagnostic=None,allow_native=False,native_records=None,allow_unresolved_sampler=False,sampler_calibration=None,*, scoped_selection=None,export_name=None,qualified_shortcuts=False,modern_variants=None):
+def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_sparse=False,sparse_records=None,diagnostic=None,allow_native=False,native_records=None,allow_unresolved_sampler=False,sampler_calibration=None,*, scoped_selection=None,export_name=None,qualified_shortcuts=False,modern_variants=None,probe_source=False):
     need(sampler_calibration is None or (allow_native and native_records is not None),"sampler calibration requires research qualification record")
     need(not allow_unresolved_sampler or (allow_native and allow_sparse and native_records is not None),"unresolved sampler is non-installable audit only")
     def context(**fields):
@@ -766,13 +767,20 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
     is_modern=any(prog.get('m_PlayerSubPrograms') for sub in parsed.get('m_SubShaders',[]) for pa in sub.get('m_Passes',[]) for prog in pa.values() if isinstance(prog,dict))
     need(not s['errors'],'extraction error')
     if is_modern:
-        from modern_bindings import QUALIFICATION
-        need(modern_variants is not None and modern_variants and all(v.get('modern_qualification')==QUALIFICATION for v in modern_variants), 'modern PlayerSubPrograms mapping not qualified')
+        allowed=(QUALIFICATION,PROBE_QUALIFICATION) if probe_source else (QUALIFICATION,)
+        need(modern_variants is not None and modern_variants and all(v.get('modern_qualification') in allowed for v in modern_variants), 'modern PlayerSubPrograms mapping not qualified')
+        qualifications={v['modern_qualification'] for v in modern_variants}
+        need(len(qualifications)==1,'mixed modern source qualifications')
+        source_probe=PROBE_QUALIFICATION in qualifications
         vv=repair_variant_keywords(parsed,modern_variants)
         need(native_records is not None,'modern mapping requires research qualification record')
-        native_records.append({'model':['MODERN_PLAYER_SUBPROGRAMS'],'qualification':QUALIFICATION,'runtimeQualification':'NOT_RUN'})
-    else:vv=repair_variant_keywords(parsed,json.loads((folder/'variants.json').read_text(encoding='utf-8')))
-    matrix_layouts={(cb['resolved_name'],cb['m_Size']) for v in vv for cb in v['bindings'].get('m_ConstantBuffers',[]) if v.get('modern_qualification')=='UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH' and any(p.get('m_ArraySize',0)>0 for p in cb.get('m_MatrixParams',[]))} if is_modern else set()
+        rec={'model':['MODERN_PLAYER_SUBPROGRAMS'],'qualification':next(iter(qualifications)),'runtimeQualification':'NOT_RUN'}
+        if source_probe:rec.update(sourceUnityVersion=s['unity_version'],sourceSemantics='UNVALIDATED')
+        native_records.append(rec)
+    else:
+        source_probe=False
+        vv=repair_variant_keywords(parsed,json.loads((folder/'variants.json').read_text(encoding='utf-8')))
+    matrix_layouts={(cb['resolved_name'],cb['m_Size']) for v in vv for cb in v['bindings'].get('m_ConstantBuffers',[]) if declaration_matched(v) and any(p.get('m_ArraySize',0)>0 for p in cb.get('m_MatrixParams',[]))} if is_modern else set()
     custom_layouts=paired_custom_layouts(vv) if is_modern else {}
     need(not parsed.get('m_Dependencies'),'shader dependencies')
     if scoped_selection is not None:
@@ -794,6 +802,7 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
     else:fallback=None
     context(phase="properties")
     name=export_name or recovered_names(namespace,report.get('shaders',[])).get(s['folder'],namespace+'/'+s['name']);lines=['// EXPERIMENTAL desktop reconstruction; verify in Unity. Not original source.','Shader '+quote(name),' {',' Properties {']
+    if source_probe:lines.insert(1,'// SOURCE SCHEMA PROBE ONLY: '+s['unity_version']+'; semantics and runtime NOT qualified.')
     for p in parsed['m_PropInfo']['m_Props']:
         text=prop(p,modern=is_modern);need(not text.startswith('//'),'unsupported property');lines.append('  '+text)
     lines.append(' }');passed=0
@@ -825,7 +834,7 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
             if projection:
                 native_records.append({'subshader':si,'passIndex':pi,'model':['INFERRED_STAGE_PAIRING'],**projection[0],'signatureCheck':'PASS'})
             if is_modern and any(f==1 for v in variants for f in v.get("modern_keyword_flags",{}).values()):
-                native_records.append({"subshader":si,"passIndex":pi,"model":["MODERN_LOCAL_KEYWORD_FLAGS"],"qualification":"UNITY_2022_3_22F1_D3D11_KEYWORD_SPACE"})
+                native_records.append({"subshader":si,"passIndex":pi,"model":["MODERN_LOCAL_KEYWORD_FLAGS"],"qualification":"SOURCE_KEYWORD_FLAGS_UNVALIDATED" if source_probe else "UNITY_2022_3_22F1_D3D11_KEYWORD_SPACE"})
             if is_modern:
                 from variant_export import coupled_keywords
                 linked=coupled_keywords(domain)
@@ -911,7 +920,7 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                                 need(sampler_name in inline_slots or sampler_name not in decls,'inline sampler name collision')
                                 need(sampler_name not in inline_slots or inline_slots[sampler_name]==slot,'inline sampler slot conflict')
                                 inline_slots[sampler_name]=slot
-                            rec.update(model=['UNITY_2022_INLINE_SAMPLER'],qualification='MEASURED_D3D11_WIN64_2022_3_22F1',
+                            rec.update(model=['UNITY_2022_INLINE_SAMPLER'],qualification='SOURCE_SAMPLER_ENCODING_UNVALIDATED' if source_probe else 'MEASURED_D3D11_WIN64_2022_3_22F1',
                                        samplers=[dict(x,hlsl=inline[x['bindPoint']]) for x in sp['m_Samplers']])
                         elif calibrated:rec['calibrationInputSha256']=sampler_calibration['inputSha256']
                         if rec not in native_records:native_records.append(rec)
@@ -1064,14 +1073,15 @@ def write_shader_metadata(source, destination, item, report, diagnostics,modern_
     shutil.copy2(source/'metadata.json',destination/'metadata.json')
 
 
-def export_report(root,project,allow_sparse=False,*, output_parent=None,compatibility=True,experimental_modern=False,modern=False):
+def export_report(root,project,allow_sparse=False,*, output_parent=None,compatibility=True,experimental_modern=False,modern=False,probe_source=False):
     """Keep the original Python API default for existing integrations."""
     project=Path(project).resolve()
+    need(not probe_source or (experimental_modern and output_parent is not None and not compatibility),'source version probe requires --stage-export --experimental-modern')
     need(not modern or not compatibility,'modern export requires the standard namespace')
     need(not experimental_modern or (output_parent is not None and not compatibility),'modern research requires --stage-export and nonlegacy namespace')
     try:
         if output_parent is not None:
-            return _export_report(root,project,allow_sparse,Path(output_parent).resolve(),compatibility,experimental_modern or modern)
+            return _export_report(root,project,allow_sparse,Path(output_parent).resolve(),compatibility,experimental_modern or modern,probe_source)
         need((project/'Assets').is_dir() and (project/'ProjectSettings/ProjectVersion.txt').is_file(),'not a Unity project')
         with publish_lock(project):
             return _export_report(root,project,allow_sparse,None,compatibility,modern)
@@ -1079,7 +1089,7 @@ def export_report(root,project,allow_sparse=False,*, output_parent=None,compatib
         raise Blocked(str(ex)) from ex
 
 
-def _export_report(root,project,allow_sparse,output_parent,compatibility,experimental_modern=False):
+def _export_report(root,project,allow_sparse,output_parent,compatibility,experimental_modern=False,probe_source=False):
     root=Path(root).resolve();project=Path(project).resolve();need((project/'Assets').is_dir() and (project/'ProjectSettings/ProjectVersion.txt').is_file(),'not a Unity project')
     r=json.loads((root/'report.json').read_text(encoding='utf-8'));need(r['status'] in ('EXTRACTED','PARTIAL'),'analysis did not finish')
     calibration=installed_calibration() if any(s.get('unity_version')==SOURCE_VERSION for s in r['shaders']) else None
@@ -1175,13 +1185,16 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
                     md=json.loads((root/key/'metadata.json').read_text(encoding='utf-8'))
                     if any(prog.get('m_PlayerSubPrograms') for sub in md['m_ParsedForm']['m_SubShaders'] for pa in sub['m_Passes'] for prog in pa.values() if isinstance(prog,dict)):
                         en=json.loads((root/key/'program_index.json').read_text(encoding='utf-8'))
-                        modern_rows[key]=build_modern(md,en,root,s['unity_version'],s['build_target'])
+                        modern_rows[key]=build_modern(md,en,root,s['unity_version'],s['build_target'],probe_source=probe_source)
                         item['experimentalModern']=True
-                n,src=assemble(root,s,r,namespace,lambda ref,kind:graph.resolve(key,ref,kind,build,research_pass=research_pass if experimental_modern and allow_sparse else None),plan_rows,allow_sparse,sparse,failure_context,True,native,sampler_calibration=calibration,export_name=names[key],qualified_shortcuts=not compatibility,modern_variants=modern_rows.get(key))
+                n,src=assemble(root,s,r,namespace,lambda ref,kind:graph.resolve(key,ref,kind,build,research_pass=research_pass if experimental_modern and allow_sparse else None),plan_rows,allow_sparse,sparse,failure_context,True,native,sampler_calibration=calibration,export_name=names[key],qualified_shortcuts=not compatibility,modern_variants=modern_rows.get(key),probe_source=probe_source)
                 (f/'Recovered.shader').write_text(src,encoding='utf-8',newline='\n')
                 inferred=any('INFERRED_STAGE_PAIRING' in rec.get('model',[]) for rec in native)
                 dependency_research=any(e['source']=='research_exact_pass_of_inferred_target' for e in graph.edges[key])
                 research_plan={'experimentalModern':True,'runtimeQualification':'NOT_RUN','reconstructionModels':native} if key in modern_rows else {}
+                if any(v.get('modern_qualification')==PROBE_QUALIFICATION for v in modern_rows.get(key,[])):
+                    item['sourceVersionProbe']=True
+                    research_plan.update(sourceVersionProbe=True,sourceUnityVersion=s['unity_version'],sourceSemantics='UNVALIDATED')
                 if inferred:research_plan['inferredStagePairing']=True
                 if dependency_research:research_plan['researchDependencies']=[e for e in graph.edges[key] if e['source']=='research_exact_pass_of_inferred_target']
                 (f/'ValidationPlan.json').write_text(json.dumps({'version':1,'shader':n,'sourceSha256':hashlib.sha256(src.encode('utf-8')).hexdigest(),'passes':plan_rows,**({'observedOnly':True} if sparse else {}),**research_plan},indent=2,ensure_ascii=False),encoding='utf-8')
@@ -1211,6 +1224,7 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
             (f/'Recovery.json').write_text(json.dumps(item,indent=2,ensure_ascii=False),encoding='utf-8');items.append(item)
         summary={'export_version':'0.7.0-preview','observed_sparse_enabled':allow_sparse,'analysis_version':r.get('version'),'input':r['input'],'input_sha256':r['input_sha256'],'analysis':str(root),'selected':len(items),'excluded':len(r['excluded_shaders']),'statuses':dict(collections.Counter(i['status'] for i in items)),'shaders':items}
         if modern_rows:summary['export_version']='0.7.0-preview-public.8'
+        if probe_source:summary.update(sourceVersionProbe=True,sourceSemantics='UNVALIDATED',runtimeQualification='NOT_RUN',stageOnly=True)
         if reused:summary['reused']=len(reused)
         if not items and target.exists():
             print('PROJECT EXPORT '+str(target),flush=True)
@@ -1230,10 +1244,11 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('analysis')
     p.add_argument('project')
+    p.add_argument('--probe-modern-source',action='store_true',help='Research only: test the 2022.3 patch-family source schema')
     p.add_argument('--stage-export',help='Prepare the export under a new folder outside Unity Assets and Packages')
     p.add_argument('--observed-sparse',action='store_true',help='Opt in to incomplete sparse-domain candidates with explicit missing-state errors')
     p.add_argument('--modern',action='store_true',help='Reconstruct Unity 2022.3.22f1 Win64 D3D11 PlayerSubPrograms')
     p.add_argument('--experimental-modern',action='store_true',help='Stage-only 2022.3.22f1 D3D11 parameter mapping research; never publishes to Assets')
     p.add_argument('--legacy-export',action='store_true',help='Use Assets/FACSRecoveredShaders and FACS/Recovered shader names')
     a=p.parse_args()
-    export_report(a.analysis,a.project,a.observed_sparse,output_parent=a.stage_export,compatibility=a.legacy_export,experimental_modern=a.experimental_modern,modern=a.modern)
+    export_report(a.analysis,a.project,a.observed_sparse,output_parent=a.stage_export,compatibility=a.legacy_export,experimental_modern=a.experimental_modern,modern=a.modern,probe_source=a.probe_modern_source)

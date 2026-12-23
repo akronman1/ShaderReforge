@@ -1,5 +1,6 @@
 """Exact desktop variant domains. No invented stages or missing combinations."""
 import itertools, re, math
+from modern_bindings import declaration_matched
 STEREO={'UNITY_SINGLE_PASS_STEREO','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON'}
 class VariantError(ValueError): pass
 
@@ -142,7 +143,7 @@ def paired_domain(variants,allow_tessellation=False):
 def projected_desktop_domain(variants):
     """Research-only natural join of two stage projections. This does not
     prove that a full keyword tuple existed in the original build."""
-    require(variants and all(v.get('modern_qualification')=='UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH' and v['stage'] in ('progVertex','progFragment') for v in variants),'stage projection requires qualified modern VS/PS')
+    require(variants and all(declaration_matched(v) and v['stage'] in ('progVertex','progFragment') for v in variants),'stage projection requires qualified modern VS/PS')
     a,b=(stage_table(variants,stage) for stage in ('progVertex','progFragment'))
     active=set().union(*a,*b)
     ak,bk=(stage_keys(t)&active for t in (a,b));shared=ak&bk
@@ -418,7 +419,7 @@ def inspect_domain(parsed, variants):
             row={'subshader':si,'pass':pi,'name':pa.get('m_State',{}).get('m_Name','')}
             vv=[v for v in variants if v['subshader']==si and v['pass']==pi]
             try:
-                domain=paired_domain(vv);scopes=scopes_from_pass(pa,vv,experimental_local_flags=all(v.get("modern_qualification")=="UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH" for v in vv))
+                domain=paired_domain(vv);scopes=scopes_from_pass(pa,vv,experimental_local_flags=all(declaration_matched(v) for v in vv))
                 keys=set().union(*domain);fixed=set.intersection(*(set(k) for k in domain));dynamic=keys-fixed
                 row.update(scopes={k:scopes.get(k,'global') for k in sorted(keys)},fixed=sorted(fixed),
                            observed=[dict(keywords=sorted(k),**{n:v['candidates'][0]['sha256'] for n,v in zip(('vertex','fragment','geometry'),stages)}) for k,stages in sorted(domain.items(),key=lambda x:tuple(sorted(x[0])))],

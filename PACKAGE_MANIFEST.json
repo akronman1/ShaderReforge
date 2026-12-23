@@ -1,5 +1,6 @@
 {
   "assetGuids": {
+    "0503a9fa4efc481caeba57d4c7d5ab8e": "Assets/ShaderReforge/Editor/RecoveryDashboard.cs",
     "18f1004d91677a2418b234c373dc1331": "Assets/ShaderReforge/Core/sampler_research.py",
     "2e9f463f129c8ae44a37dcc67d0740f3": "Assets/ShaderReforge/THIRD_PARTY_NOTICES.md",
     "31140802e0a6a9e4bb842326c292babb": "Assets/ShaderReforge/Core/shaderreforge.py",
@@ -50,8 +51,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/asset_browser.py",
-      "sha256": "0ab8fbf28a050943c2fe415672e9b0903fd16660865cc42a32d648f16e07ddcf",
-      "size": 8884
+      "sha256": "d4cb8609b1eaaa8c39ad20f044a0f0358a5bb83e76de9aa39e9a8a66908d73e1",
+      "size": 8913
     },
     {
       "path": "Assets/ShaderReforge/Core/asset_browser.py.meta",
@@ -145,8 +146,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/modern_bindings.py",
-      "sha256": "df743758681b89d4faf519a1a2ec1a67d3218738f76dffda0ec63b31487bbbc8",
-      "size": 14766
+      "sha256": "a523d2de94399684d461709cd275d2233963e6db3db4644d85449d3fabb15cc2",
+      "size": 15629
     },
     {
       "path": "Assets/ShaderReforge/Core/modern_bindings.py.meta",
@@ -155,8 +156,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/project_export.py",
-      "sha256": "10ae3bf839bec609b9e7293a57dd60f70c1b358fa382923308d609b302b754b9",
-      "size": 101626
+      "sha256": "f8b95c9a3e6fa30f8345d52de8a99bb1de43cbd13badbb7563de67d5e7f8ca8e",
+      "size": 103005
     },
     {
       "path": "Assets/ShaderReforge/Core/project_export.py.meta",
@@ -225,8 +226,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/shader_decompiler.py",
-      "sha256": "792de737b98ae1b310cc1b20245c1b4e32dffcf9049ca98e5568fb3ea9701ed5",
-      "size": 23629
+      "sha256": "8297a3264af3cb01eb8412b693307314e24eb06cdd6510dafd748a2793f5be96",
+      "size": 25496
     },
     {
       "path": "Assets/ShaderReforge/Core/shader_decompiler.py.meta",
@@ -275,8 +276,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/unity_reader.py",
-      "sha256": "83a533129dadd342da5bb308b19f418536a736d9544f7d0202e7cd83c62083ed",
-      "size": 26830
+      "sha256": "897a66c6404e4853e0590ca3954da0439c44d254c46c40c698107f8fc11538bc",
+      "size": 30870
     },
     {
       "path": "Assets/ShaderReforge/Core/unity_reader.py.meta",
@@ -285,8 +286,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/variant_export.py",
-      "sha256": "23af8dba990df1e78beccd63c684a50d172a396d6aebbc661e31f53cd77ea35f",
-      "size": 25097
+      "sha256": "920ab4447d72b06db7f40a915cc129f425c1b30c810d294d50992b64d5de3677",
+      "size": 25041
     },
     {
       "path": "Assets/ShaderReforge/Core/variant_export.py.meta",
@@ -319,9 +320,19 @@
       "size": 243
     },
     {
+      "path": "Assets/ShaderReforge/Editor/RecoveryDashboard.cs",
+      "sha256": "d37f94cd661cd5fda89433dfeb1ec0fadbe29f184b5a8a064dfb09e30ca63722",
+      "size": 29954
+    },
+    {
+      "path": "Assets/ShaderReforge/Editor/RecoveryDashboard.cs.meta",
+      "sha256": "2f8ee873606e2b70eb74b7f57ff25dc8a2025e7a77c2f772af25a9aaf7e30129",
+      "size": 243
+    },
+    {
       "path": "Assets/ShaderReforge/Editor/ShaderDecompilerWindow.cs",
-      "sha256": "cac6f272e345b63f002136b751a5788d42b7c26a7024ddbdb644ffd4e6f945f2",
-      "size": 33714
+      "sha256": "874c695caaad58458f2245f2f83abbdc45cc93fc9b1a79b070f5dc704e989cd8",
+      "size": 34687
     },
     {
       "path": "Assets/ShaderReforge/Editor/ShaderDecompilerWindow.cs.meta",
@@ -361,6 +372,6 @@
   ],
   "product": "ShaderReforge",
   "productRoot": "Assets/ShaderReforge",
-  "release": "0.7.0-preview-public.8",
+  "release": "0.7.0-preview-public.9-dev.1-resultsui-hotfix.1",
   "unity": "2022.3.22f1"
 }

@@ -1,0 +1,212 @@
+{
+  "build": "0.7.0-preview-public.9-dev.1",
+  "status": "RESEARCH_BUILD_READY_KF3_INPUT_BLOCKED",
+  "base_archive_sha256": "a7b73e60ef822563b56c4e503ffed97b2c5576536dd58fff54c3d266e1eabc4e",
+  "tests": {
+    "total": 62,
+    "passed": 62,
+    "existing": 54,
+    "new_synthetic": 8,
+    "actual_unity_67f2": "NOT_RUN"
+  },
+  "regression": {
+    "night": {
+      "input_sha256": "87c91441aec29a9a3d1ef4120cb90d32bf0fe373b9e0b11854f9c658228477d7",
+      "summary": {
+        "discovered_shaders": 66,
+        "excluded_shaders": 29,
+        "shaders": 37,
+        "shaders_all_dxbc_have_candidates": 37,
+        "materials": 85,
+        "program_entries": 8506,
+        "unique_payloads": 3327,
+        "unique_formats": {
+          "DXBC": 3327
+        },
+        "entry_formats": {
+          "PARAMETERS_DECODED": 2245,
+          "DXBC": 6261
+        },
+        "variant_bindings": {
+          "MATCHED": 6303
+        },
+        "ir_status": {
+          "PARSED": 3327
+        },
+        "hlsl_status": {
+          "NATIVE_CANDIDATE_UNVALIDATED": 3327
+        },
+        "errors": 0
+      },
+      "recovered_shader_sha256_against_public8_stages": {
+        "matched": 37,
+        "total": 37
+      },
+      "object_to_dxbc_links_against_inventory": {
+        "matched": 3747,
+        "total": 3747
+      }
+    },
+    "old": {
+      "input_sha256": "f137552848544d6ebb1ce461f7930fee911ef87a2032f4492a23430b6ba402d5",
+      "summary": {
+        "discovered_shaders": 43,
+        "excluded_shaders": 32,
+        "shaders": 11,
+        "shaders_all_dxbc_have_candidates": 11,
+        "materials": 464,
+        "program_entries": 4736,
+        "unique_payloads": 1750,
+        "unique_formats": {
+          "DXBC": 1750
+        },
+        "entry_formats": {
+          "DXBC": 4736
+        },
+        "variant_bindings": {
+          "MATCHED": 5128
+        },
+        "ir_status": {
+          "PARSED": 1750
+        },
+        "hlsl_status": {
+          "NATIVE_CANDIDATE_UNVALIDATED": 1750
+        },
+        "errors": 0
+      },
+      "recovered_shader_bytes": {
+        "matched": 11,
+        "total": 11
+      }
+    }
+  },
+  "full_night_inventory": {
+    "reader": "native",
+    "source_root": "/mnt/data/World-5-Pyatyorochka-noch-Asset-.file_9b6c256b-1bbb-45de-99bf-1ed01e31cb4a.191.vrcw",
+    "file_status": {
+      "PARTIAL": 1
+    },
+    "object_status": {
+      "COMPUTE_DXBC_UNQUALIFIED": 12,
+      "DXBC_INVENTORIED": 66
+    },
+    "shader_objects": 66,
+    "compute_objects": 12,
+    "shader_names": [
+      "5ka/AudioLink",
+      "5ka/Cutout",
+      "5ka/Emissive",
+      "5ka/Fence",
+      "5ka/Foliage",
+      "5ka/Glass",
+      "5ka/Metal",
+      "5ka/Particle Additive",
+      "5ka/Particle Transparent",
+      "5ka/Ray",
+      "5ka/Sewer Walls",
+      "5ka/Sewer Water",
+      "5ka/Simple",
+      "5ka/Simple Rotate",
+      "5ka/TV",
+      "5ka/Transition",
+      "5ka/Transparent",
+      "5ka/Triplanar",
+      "5ka/Vertex Blend",
+      "5ka/Void",
+      "5ka/Window",
+      "5ka/_OLDParticle Cutout",
+      "5kaClock",
+      "AudioLink/Internal/AudioLink",
+      "Bakery/Light",
+      "FX/MirrorReflection",
+      "FlexiCurve/Fairy Lights",
+      "Hidden/CubeFace",
+      "Hidden/PostProcessing/Bloom",
+      "Hidden/PostProcessing/Copy",
+      "Hidden/PostProcessing/CopyStd",
+      "Hidden/PostProcessing/CopyStdFromDoubleWide",
+      "Hidden/PostProcessing/CopyStdFromTexArray",
+      "Hidden/PostProcessing/Debug/Histogram",
+      "Hidden/PostProcessing/Debug/LightMeter",
+      "Hidden/PostProcessing/Debug/Overlays",
+      "Hidden/PostProcessing/Debug/Vectorscope",
+      "Hidden/PostProcessing/Debug/Waveform",
+      "Hidden/PostProcessing/DeferredFog",
+      "Hidden/PostProcessing/DepthOfField",
+      "Hidden/PostProcessing/DiscardAlpha",
+      "Hidden/PostProcessing/FinalPass",
+      "Hidden/PostProcessing/GrainBaker",
+      "Hidden/PostProcessing/Lut2DBaker",
+      "Hidden/PostProcessing/MotionBlur",
+      "Hidden/PostProcessing/MultiScaleVO",
+      "Hidden/PostProcessing/ScalableAO",
+      "Hidden/PostProcessing/ScreenSpaceReflections",
+      "Hidden/PostProcessing/SubpixelMorphologicalAntialiasing",
+      "Hidden/PostProcessing/TemporalAntialiasing",
+      "Hidden/PostProcessing/Texture2DLerp",
+      "Hidden/PostProcessing/Uber",
+      "Hidden/VRCLV/FroxelClusteringBuild",
+      "Hidden/VRCLV/FroxelShadowCullPyramid",
+      "Hidden/VRCLV/PointLightShadowDepthEncode",
+      "Hidden/VRCLV/PointLightShadowRuntimeBlur",
+      "Legacy Shaders/Particles/Alpha Blended Premultiply",
+      "Legacy Shaders/VertexLit",
+      "MagnaLuna/BoxProjectionReflection5",
+      "Particles/Standard Unlit",
+      "RED_SIM/GPU Snow",
+      "TextMeshPro/Mobile/Distance Field",
+      "Unlit/Color",
+      "Unlit/Texture",
+      "Unlit/Transparent Cutout",
+      "VRChat/Mobile/Worlds/Supersampled UI"
+    ],
+    "unique_dxbc": 7006,
+    "graphics_unique_dxbc": 6965,
+    "compute_unique_dxbc": 41,
+    "entry_formats": {
+      "COMPUTE_DXBC": 49,
+      "DXBC": 17583,
+      "PARAMETER_REFERENCE": 3832
+    },
+    "reference_status": {
+      "REFERENCED": 17853
+    },
+    "versions": {
+      "2022.3.22f1": 78
+    },
+    "diagnostics": {
+      "compute_qualification": 12
+    },
+    "cover": {
+      "algorithm": "deterministic greedy; not proof of mathematical minimum",
+      "observed_unique_dxbc": 7006,
+      "covered": 7006,
+      "uncovered": 0
+    },
+    "schema_cache_sha256": null,
+    "scope": "observed D3D11 payloads only; unresolved objects and compute semantics are not covered by a binary cover claim",
+    "complete_for_observed_graphics": true,
+    "complete_all_shader_and_compute": false
+  },
+  "cas_sha256": {
+    "matched": 7006,
+    "total": 7006,
+    "bytes": 39634568
+  },
+  "schema_registry_real_old_world": {
+    "schemas": 3,
+    "errors": 0
+  },
+  "blocked": [
+    "No original KF3 resources in this environment",
+    "No Unity editor here",
+    "UnityPy independent reference not executed here",
+    "Shader Fes 2021 original VRCW unavailable",
+    "External shader resource streams not qualified",
+    "Compute kernel semantics / HLSL not qualified",
+    "Other Unity major/minor source schemas not qualified"
+  ],
+  "original_resources_modified": false,
+  "github_modified": false,
+  "work_project_modified": false
+}

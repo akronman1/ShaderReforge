@@ -2,7 +2,7 @@
 """ShaderReforge. From bytecode to source."""
 import argparse, collections, hashlib, json, re, subprocess, sys, tempfile
 from pathlib import Path
-from unity_reader import NameFilteredShader, native_objects, unitypy_objects
+from unity_reader import NameFilteredShader, native_objects, unitypy_objects, SchemaRegistry
 from dxbc import analyze
 from gpu_programs import D3D11_COMPILER_PLATFORM, SegmentBudget, classify, program_blobs, unpack_program
 from reconstruct import skeleton, keyword_names
@@ -122,15 +122,18 @@ def run(args):
     out.mkdir(parents=True,exist_ok=True);programdir=out/'programs';programdir.mkdir();shdir=out/'shaders';shdir.mkdir();mats=out/'materials';mats.mkdir()
     report={'version':VERSION,'input':src.name,'input_sha256':file_sha(src),'reader':args.reader,'target':TARGET,'status':'IN_PROGRESS','shaders':[],'excluded_shaders':[],'materials':[],'errors':[],'selection':{'include_known':args.include_known,'include_postprocessing':args.include_postprocessing,'names':args.shader_name},'unique_programs':{},'decompiler_backend':str(Path(args.decompiler).name) if args.decompiler else None}
     write_json(out/'report.json',report)
-    reader=native_objects if args.reader=='native' else unitypy_objects
+    schemas=SchemaRegistry.load(args.schema_cache) if getattr(args,'schema_cache',None) else None
+    reader=(lambda path:native_objects(path,schemas=schemas)) if args.reader=='native' and schemas is not None else native_objects if args.reader=='native' else unitypy_objects
     chosen={tuple(pair) for pair in getattr(args,"shader_object",[])}
     explicit=bool(chosen or args.shader_name)
     if explicit:
         report['shader_catalog'],included=selection_closure(reader(src),chosen,lambda name:name in args.shader_name,shader_folder)
+    if getattr(args,'probe_modern_source',False):report['source_probe']={'build':'0.7.0-preview-public.9-dev.1','policy':'2022.3 patch-family structural checks only','runtimeQualification':'NOT_RUN'}
+    if schemas is not None:report['schema_cache']={'sha256':file_sha(Path(args.schema_cache)),'exact_type_hash_only':True,'schema_count':len(schemas.rows)}
     located=set()
     by_hash={};shader_count=material_count=discovered_shaders=0;decomp_attempts=0
     # Explicit selections (including dependency closure) retain full reads.
-    objects=(native_objects(src,shader_filter=lambda name:selection_reason(name,args.include_known,args.include_postprocessing))
+    objects=(native_objects(src,shader_filter=lambda name:selection_reason(name,args.include_known,args.include_postprocessing),schemas=schemas)
              if args.reader=='native' and not explicit and not (args.include_known and args.include_postprocessing)
              else reader(src))
     for filename,pid,cl,unity,platform,obj,error in objects:
@@ -212,10 +215,11 @@ def run(args):
                 entries.append(entry)
         except Exception as ex:errors.append({'error':str(ex)})
         vv=variants(obj,entries)
-        if modern and unity=='2022.3.22f1' and is_windows_target(platform) and obj.get('platforms')==[4]:
+        probe_source=getattr(args,'probe_modern_source',False)
+        if modern and (unity=='2022.3.22f1' or probe_source) and is_windows_target(platform) and obj.get('platforms')==[4]:
             from modern_bindings import build as build_modern
             try:
-                vv=build_modern(obj,entries,out,unity,platform)
+                vv=build_modern(obj,entries,out,unity,platform,probe_source=probe_source)
                 for v in vv:
                     if v['binding_status']!='MATCHED':
                         errors.append(dict(stage=v['stage'],blob_index=v['blob_index'],parameter_blob_index=v['parameter_blob_index'],error=v.get('reason','unresolved modern reference')))
@@ -224,6 +228,10 @@ def run(args):
                     if e['format']=='PARAMETERS_UNDECODED' and e['blob_index'] in decoded:e['format']='PARAMETERS_DECODED'
             except (ValueError,TypeError,KeyError,IndexError,OSError) as ex:
                 errors.append({'error':'modern binding qualification: '+str(ex)})
+        if modern and unity!='2022.3.22f1' and not probe_source:
+            errors.append({'error':'modern source version '+str(unity)+' not qualified; run offline --probe-modern-source'})
+        if probe_source and modern and not (is_windows_target(platform) and obj.get('platforms')==[4]):
+            errors.append({'error':'modern source probe: unsupported source platform or compiler slot layout'})
         write_json(folder/'program_index.json',entries);write_json(folder/'variants.json',vv);(folder/'reconstructed.shaderlab.txt').write_text(skeleton(obj,vv),encoding='utf-8')
         summary=dict(loc,name=name,excluded_compiler_platforms=[int(p) for p in obj.get('platforms',[]) if int(p) not in slots],folder=folder.relative_to(out).as_posix(),programs=len(entries),formats=dict(collections.Counter(e['format'] for e in entries)),variant_count=len(vv),binding_status=dict(collections.Counter(x['binding_status'] for x in vv)),errors=errors)
         hashes={e['sha256'] for e in entries if 'sha256' in e}
@@ -240,10 +248,12 @@ def run(args):
 
 def main(argv=None):
     p=argparse.ArgumentParser(prog='shaderreforge',description=__doc__)
-    p.add_argument('--version',action='version',version='ShaderReforge 0.7.0-preview-public.8')
+    p.add_argument('--version',action='version',version='ShaderReforge 0.7.0-preview-public.9-dev.1 (source probe)' )
     p.add_argument('bundle')
     p.add_argument('-o','--output',required=True)
     p.add_argument('--reader',choices=('native','unitypy'),default='native')
+    p.add_argument('--schema-cache',type=Path,help='Exact native type-tree registry from original embedded schemas')
+    p.add_argument('--probe-modern-source',action='store_true',help='Test 2022.3 patch-family schema offline; no source-version runtime qualification')
     p.add_argument('--ir',action='store_true',help='write complete token IR (can be large)')
     p.add_argument('--decompiler',help='absolute path to trusted 3Dmigoto-compatible cmd_Decompiler.exe')
     p.add_argument('--fxc',help='optional path to trusted Windows SDK fxc.exe for standalone stage compilation')
@@ -260,6 +270,9 @@ def main(argv=None):
     p.add_argument('--modern',action='store_true',help='Include 2022.3.22f1 Win64 D3D11 PlayerSubPrograms in the project export')
     p.add_argument('--legacy-export',action='store_true',help='Use Assets/FACSRecoveredShaders and FACS/Recovered shader names')
     a=p.parse_args(argv)
+    if a.schema_cache and a.reader!='native':p.error('--schema-cache requires native reader')
+    if a.probe_modern_source and any(x.lower() in ('assets','packages') for x in Path(a.output).resolve().parts):p.error('source probe output must be outside Unity Assets and Packages')
+    if a.probe_modern_source and a.export_project:p.error('source probe must stay outside the Unity project; use project_export.py --stage-export --experimental-modern --probe-modern-source')
     if a.modern and (a.legacy_export or not a.export_project):p.error('--modern requires --export-project without --legacy-export')
     if a.max_decompile is not None and a.max_decompile<0:p.error('negative limit')
     if a.decompiler and not Path(a.decompiler).is_file():p.error('decompiler executable missing')

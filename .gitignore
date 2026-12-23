@@ -5,3 +5,12 @@
 /Obj/
 __pycache__/
 *.pyc
+
+# Generated output and distributables
+/dist/
+/dist-check/
+/ShaderReforgeAnalysis/
+/Assets/RecoveredShaders/
+/Assets/FACSRecoveredShaders/
+*.unitypackage
+*_Source.zip

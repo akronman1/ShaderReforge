@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0-preview-public.9-dev.1 + Results UI Hotfix 1
+
+- Adds the opt-in source probe for Unity 2022.3 patch sources, with exact embedded schema matching, DXBC SHA-256 inventory, provenance and explicit diagnostics.
+- Adds separate inventory of Shader and ComputeShader objects; compute reconstruction is not qualified.
+- Includes Results UI: recovery status totals, search, filters, diagnostics and report links (RU/EN). Hotfix 1 normalizes missing and invalid report paths when reopening the dashboard.
+- Maintainer confirmed local KF3 shader recovery. This is still a preview; complete binary coverage and GPU equivalence are not asserted.
+- Moves the historical public.7 licensing refresh note to [docs/history](docs/history/public7-licensing-update.md). OSL-3.0 and third-party notices are unchanged.
+
 ## 0.7.0-preview-public.8
 
 - Adds opt-in PlayerSubPrograms reconstruction in the Editor and CLI for Unity 2022.3.22f1 Win64 D3D11. Checks parameter indices, hashes, common layouts, stage masks, keyword scopes and signatures.

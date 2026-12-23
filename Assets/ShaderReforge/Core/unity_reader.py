@@ -1,5 +1,5 @@
 """Read-only UnityFS and embedded type trees. Native path: formats 17, 21, 22; optional UnityPy fallback."""
-import struct, lzma
+import struct, lzma, json
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
@@ -351,8 +351,52 @@ class Span:
         found=self[start:end].find(needle)
         return -1 if found<0 else start+found
 
+class SchemaRegistry:
+    """Optional exact type-hash registry from original embedded type trees.
+
+    Never substitutes a nearby Unity version or a class-name-only schema.
+    An exact object-size check remains mandatory after decoding.
+    """
+    def __init__(self):self.rows={};self.conflicts=set()
+    @staticmethod
+    def key(version,unity,platform,endian,cl,stripped,script_index,digest):
+        return (version,unity,platform,endian,cl,stripped,script_index,digest)
+    @staticmethod
+    def canonical(node):
+        remaining=[MAX_TREE_NODES]
+        def visit(n,depth=0):
+            remaining[0]-=1
+            if remaining[0]<0 or depth>MAX_VALUE_DEPTH or not isinstance(n,(tuple,list)) or len(n)!=5:raise ValueError('invalid cached type tree')
+            t,name,size,flags,children=n
+            if not isinstance(t,str) or not isinstance(name,str) or len(t)>4096 or len(name)>4096 or type(size) is not int or type(flags) is not int or not isinstance(children,list):raise ValueError('invalid cached type node')
+            return (t,name,size,flags,[visit(c,depth+1) for c in children])
+        return visit(node)
+    def add(self,key,node,origin):
+        if key[4] not in (21,48,72) or key[-1]=='0'*32 or node is None:return
+        node=self.canonical(node)
+        if key in self.conflicts:raise ValueError('previously conflicting exact type hash: '+str(key))
+        if key in self.rows and self.rows[key]['tree']!=node:
+            self.conflicts.add(key);del self.rows[key];raise ValueError('conflicting exact type hash: '+str(key))
+        if key not in self.rows:self.rows[key]={'tree':node,'origin':origin}
+    def get(self,key):return self.rows.get(key,{}).get('tree')
+    def save(self,path):
+        Path(path).write_text(json.dumps({'version':1,'schemas':[dict(key=list(k),**v) for k,v in sorted(self.rows.items())],'conflicts':[list(k) for k in sorted(self.conflicts)]},ensure_ascii=False,indent=2),encoding='utf-8')
+    @classmethod
+    def load(cls,path):
+        p=Path(path)
+        if p.stat().st_size>64*1024**2:raise ValueError('schema registry exceeds 64 MiB')
+        raw=json.loads(p.read_text(encoding='utf-8'));obj=cls()
+        if raw.get('version')!=1 or not isinstance(raw.get('schemas'),list) or len(raw['schemas'])>4096:raise ValueError('invalid schema registry')
+        for row in raw['schemas']:
+            k=tuple(row['key'])
+            if len(k)!=8 or type(k[0]) is not int or not isinstance(k[1],str) or type(k[2]) is not int or k[3] not in ('<','>') or k[4] not in (21,48,72) or type(k[5]) is not int or type(k[6]) is not int or not isinstance(k[7],str) or len(k[7])!=32 or any(x not in '0123456789abcdef' for x in k[7]):raise ValueError('invalid exact schema key')
+            obj.add(k,row['tree'],row.get('origin'))
+        for conflict in raw.get('conflicts',[]):
+            k=tuple(conflict);obj.conflicts.add(k);obj.rows.pop(k,None)
+        return obj
+
 class SerializedFile:
-    def __init__(self,d):
+    def __init__(self,d,schemas=None):
         r=Reader(d[:20]); ms,sz,version,offset=[r.u32() for _ in range(4)]; e=r.read('B');r.take(3)
         if version not in (17,21,22):raise ValueError(f'serialized format {version} unsupported')
         if version>=22:
@@ -366,10 +410,18 @@ class SerializedFile:
         self.data,self.endian,self.offset=d,r.endian,offset
         self.version,self.unity,self.platform,self.has_tree=version,unity,platform,bool(has_tree)
         tree_budget=[MAX_TREE_NODES,32*1024**2]
+        self.embedded_schemas=[];self.borrowed_schema_types=set()
         for _ in range(r.count(100000)):
-            cl=r.i32();r.read('B');r.read('h')
+            cl=r.i32();stripped=r.read('B');script_index=r.read('h')
             if cl==114:r.take(16)
-            r.skip(16);types.append((cl,tree(r,version,tree_budget) if has_tree else None))
+            digest=r.take(16).hex()
+            key=SchemaRegistry.key(version,unity,platform,r.endian,cl,stripped,script_index,digest)
+            tr=tree(r,version,tree_budget) if has_tree else None
+            if tr is not None and cl in (21,48,72):self.embedded_schemas.append((key,tr))
+            elif schemas is not None and cl in (21,48,72):
+                tr=schemas.get(key)
+                if tr is not None:self.borrowed_schema_types.add(len(types))
+            types.append((cl,tr))
             if has_tree and version>=21:r.skip(4*r.count(100000))
         self.objects={}
         for _ in range(r.count(MAX_OBJECTS)):
@@ -380,7 +432,7 @@ class SerializedFile:
 
     def read(self,pid):
         offset,size,_,tr=self.objects[pid]
-        if tr is None:raise ValueError('stripped type tree; enable UnityPy to read object data')
+        if tr is None:raise ValueError('stripped type tree; exact embedded schema unavailable; use --schema-cache or explicit UnityPy fallback')
         if size>MAX_BLOCK:raise ValueError('object size outside native limit')
         rr=Reader(Span(self.data,offset,size),self.endian)
         val=value(rr,tr)
@@ -429,16 +481,17 @@ class NameFilteredShader:
         self.name,self.reason=name,reason
 
 
-def native_objects(path, *, shader_filter=None):
+def native_objects(path, *, shader_filter=None, include_compute=False, include_materials=True, schemas=None, on_node=None):
     with input_files(path,diagnostics=True) as (_,files):
         for filename,flag,data in files:
+            if on_node is not None:on_node(filename,flag,len(data))
             if not flag&4:continue
-            try: index=SerializedFile(data)
+            try: index=SerializedFile(data) if schemas is None else SerializedFile(data,schemas)
             except ValueError as ex:
                 yield filename,0,0,'',None,None,str(ex)
                 continue
             for pid,(offset,size,cl,tr) in index.objects.items():
-                if cl not in (21,48):continue
+                if not (cl==48 or (include_materials and cl==21) or (include_compute and cl==72)):continue
                 try:
                     if cl==48 and shader_filter is not None and tr is not None and size<=MAX_BLOCK:
                         # Name-only scans never materialize the huge shader variant tree.
@@ -541,14 +594,18 @@ def unitypy_value(obj, *, name_only=False):
     if reader.pos!=size:raise ValueError(f'UnityPy schema consumed {reader.pos}/{size} bytes')
     return result
 
-def unitypy_objects(path):
+def unitypy_objects(path, *, include_compute=False, include_materials=True, on_node=None):
     with fallback_files(path) as (_,files):
         for name,flag,data in files:
+            if on_node is not None:on_node(name,flag,len(data))
             if not flag&4:continue
-            asset=unitypy_serialized(name,data)
+            try:asset=unitypy_serialized(name,data)
+            except Exception as ex:
+                yield name,0,0,'',None,None,str(ex)
+                continue
             for obj in asset.objects.values():
                 cl=int(obj.type.value)
-                if cl not in (21,48):continue
+                if not (cl==48 or (include_materials and cl==21) or (include_compute and cl==72)):continue
                 try:
                     yield name,obj.path_id,cl,str(asset.unity_version),str(asset.target_platform),unitypy_value(obj),None
                 except Exception as ex:

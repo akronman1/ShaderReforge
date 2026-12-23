@@ -10,7 +10,7 @@ from gpu_programs import shader_program_formats
 from unity_reader import SerializedFile, fallback_files, input_files, sniff, unitypy_serialized, unitypy_value
 
 CLASSES={1:'GameObject', 21:'Material', 28:'Texture2D', 43:'Mesh', 48:'Shader',
-         49:'TextAsset', 83:'AudioClip', 84:'RenderTexture', 89:'Cubemap',
+         49:'TextAsset', 72:'ComputeShader', 83:'AudioClip', 84:'RenderTexture', 89:'Cubemap',
          114:'MonoBehaviour', 117:'Texture3D', 147:'ResourceManager', 150:'PreloadData',
          187:'Texture2DArray', 188:'CubemapArray', 213:'Sprite', 240:'AudioMixer',
          142:'AssetBundle', 329:'VideoClip'}
@@ -143,11 +143,11 @@ def native(path, operation, node, pid, page, query):
         index=SerializedFile(data)
         if operation=='objects':
             # Unfiltered pages only touch object metadata and names on that page.
-            rows=(object_row(pid,cl,size,index.name(pid) if query and cl in (21,48) else '')
+            rows=(object_row(pid,cl,size,index.name(pid) if query and cl in (21,48,72) else '')
                   for pid,(_,size,cl,_) in index.objects.items())
             body=object_page(rows,page,query)
             for row in body['objects']:
-                if not query and row['classId'] in (21,48):row['name']=index.name(int(row['id']))
+                if not query and row['classId'] in (21,48,72):row['name']=index.name(int(row['id']))
             return dict(body,version=index.version,unity=index.unity,target=target_label(index.platform),
                         typeTree='Embedded' if index.has_tree else 'Stripped')
         if pid not in index.objects:raise ValueError('Object no longer exists')
@@ -169,7 +169,7 @@ def fallback(path, operation, node, pid, page, query):
         for obj in asset.objects.values():
             cl=int(obj.type.value)
             name=''
-            if cl in (21,48):
+            if cl in (21,48,72):
                 try:name=unitypy_value(obj,name_only=True)
                 except (AttributeError,ValueError,TypeError):pass
             rows.append(object_row(obj.path_id,cl,obj.byte_size,name))
