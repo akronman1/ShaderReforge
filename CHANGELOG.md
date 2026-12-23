@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0-preview-public.14
+
+- Fit the Results dashboard to docked windows with compact metric rows, circular status markers and responsive spacing.
+
+- Recover a single file or check shaders by name. Show per-file reading and export progress.
+- Show recovery outcomes before extraction details.
+- In partial mode, propagate observed-only Fallback coverage and verify individual UsePass targets against their plans and source hashes.
+
+
 ## 0.7.0-preview-public.9
 
 - Adds Unity Package Manager Git installation via the package subfolder and resolves the Python backend through PackageInfo for cached/embedded packages. The UnityPackage installation remains available.

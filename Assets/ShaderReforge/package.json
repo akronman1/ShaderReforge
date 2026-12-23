@@ -1,6 +1,6 @@
 {
   "name": "com.akronman1.shaderreforge",
-  "version": "0.7.0-preview-public.9",
+  "version": "0.7.0-preview-public.14",
   "displayName": "ShaderReforge",
   "description": "Editor-only UnityFS and DXBC shader recovery toolkit with a native Python backend and recovery dashboard. Python 3.10+ and Git are required for use and Git installation respectively.",
   "unity": "2022.3",

@@ -77,11 +77,13 @@ def target_label(target):
 
 
 def object_page(rows, page, query):
-    query=query.casefold()
+    shaders_only=query.startswith('shader:')
+    query=query[7:].casefold() if shaders_only else query.casefold()
     start=page*PAGE
     entries=[]
     total=0
     for row in rows:
+        if shaders_only and row["classId"]!=48:continue
         if query and query not in f'{row["kind"]} {row["name"]} {row["id"]}'.casefold():continue
         if start<=total<start+PAGE:entries.append(row)
         total+=1

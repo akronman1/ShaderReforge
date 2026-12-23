@@ -9,7 +9,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-RELEASE='0.7.0-preview-public.9'
+RELEASE='0.7.0-preview-public.14'
 NAME='ShaderReforge_'+RELEASE
 PREFIX='Assets/ShaderReforge'
 GUID=re.compile(rb'(?m)^guid: ([0-9a-f]{32})\r?$')

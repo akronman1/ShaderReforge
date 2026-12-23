@@ -51,7 +51,7 @@ namespace ShaderReforge.Editor
         private Export export;
         private ShaderRow[] rows = Array.Empty<ShaderRow>();
         private string error = "", search = "";
-        private bool russian, showReasons = true;
+        private bool diagnostics, russian, showReasons = true;
         private Vector2 scroll;
         private ShaderRow expanded;
         private GUIStyle big, wrap, smallWrap;
@@ -126,7 +126,7 @@ namespace ShaderReforge.Editor
         }
         private void OnEnable()
         {
-            minSize = new Vector2(560, 400);
+            minSize = new Vector2(320, 300);
             russian = EditorPrefs.GetBool("ShaderReforge.DashboardRussian", true);
             try { reports = NormalizeLocations(JsonUtility.FromJson<Locations>(SessionState.GetString(SessionKey, "{}"))?.items); }
             catch (Exception) { reports = Array.Empty<Location>(); }
@@ -248,11 +248,41 @@ namespace ShaderReforge.Editor
                 default: return r;
             }
         }
-        private void Metric(string label, string value)
+        private float measuredWidth;
+        private float ContentWidth => measuredWidth > 0 ? measuredWidth : position.width;
+
+        private void MetricRow(params string[] cells)
         {
-            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox, GUILayout.ExpandWidth(true)))
-            { EditorGUILayout.LabelField(label, smallWrap); EditorGUILayout.LabelField(value, big); }
+            const float gap = 4f;
+            float width = Mathf.Floor((ContentWidth - gap * 2) / 3);
+            float padding = width < 130 ? 5 : 10;
+            float inner = width - padding * 2;
+            float captionHeight = 16;
+            var style = new GUIStyle(big) { alignment = TextAnchor.MiddleLeft };
+            for (int i = 0; i < cells.Length; i += 2)
+            {
+                captionHeight = Mathf.Max(captionHeight, smallWrap.CalcHeight(new GUIContent(cells[i]), inner));
+                var number = new GUIContent(cells[i + 1]);
+                while (style.fontSize > 11 && style.CalcSize(number).x > inner)
+                    style.fontSize--;
+            }
+
+            // Reserve one fixed-height row. Only wrapped labels can increase its height.
+            float height = Mathf.Ceil(captionHeight) + 38;
+            var row = EditorGUILayout.GetControlRect(false, height, GUILayout.ExpandWidth(true),
+                GUILayout.Height(height), GUILayout.ExpandHeight(false));
+            for (int i = 0; i < 3; i++)
+            {
+                float span = (row.width + gap) / 3f;
+                float x = row.x + Mathf.Round(i * span);
+                width = row.x + Mathf.Round((i + 1) * span) - gap - x;
+                inner = Mathf.Max(1, width - padding * 2);
+                GUI.Box(new Rect(x, row.y, width, height), GUIContent.none, EditorStyles.helpBox);
+                GUI.Label(new Rect(x + padding, row.y + 5, inner, captionHeight), cells[i * 2], smallWrap);
+                GUI.Label(new Rect(x + padding, row.y + height - 31, inner, 27), cells[i * 2 + 1], style);
+            }
         }
+
         private void Bar(int[] counts, Color[] colors)
         {
             var rect = GUILayoutUtility.GetRect(0, 12, GUILayout.ExpandWidth(true));
@@ -278,7 +308,7 @@ namespace ShaderReforge.Editor
                 if (GUILayout.Button(russian ? "EN" : "RU", EditorStyles.toolbarButton, GUILayout.Width(38))) { Defer(() => { russian = !russian; EditorPrefs.SetBool("ShaderReforge.DashboardRussian", russian); }); }
             }
             if (reports.Length == 0) { EditorGUILayout.HelpBox(T("Run a decompilation or open an existing report.", "Запустите декомпиляцию или откройте существующий отчёт."), MessageType.Info); return; }
-            int index = EditorGUILayout.Popup(current, reports.Select(LocationLabel).ToArray());
+            int index = reports.Length > 1 ? EditorGUILayout.Popup(current, reports.Select(LocationLabel).ToArray()) : current;
             if (index != current) Defer(() => { current = index; Load(); });
             var loc = reports[current];
             using (new EditorGUILayout.HorizontalScope())
@@ -291,22 +321,45 @@ namespace ShaderReforge.Editor
                 int nextView = GUILayout.Toolbar(view, new[] { T("Overview", "Сводка"), T("Shaders", "Шейдеры") + " (" + rows.Length + ")" });
                 if (nextView != view) Defer(() => { view = nextView; scroll = Vector2.zero; });
             }
-            scroll = EditorGUILayout.BeginScrollView(scroll);
-            EditorGUILayout.LabelField(DisplayName(Has(export?.input) ? export.input : Has(analysis?.input) ? analysis.input : loc.input), wrap);
+            scroll.x = 0;
+            scroll = GUILayout.BeginScrollView(scroll, false, false, GUIStyle.none, GUI.skin.verticalScrollbar);
+            GUILayout.BeginVertical(GUILayout.ExpandWidth(true));
+            string filename = DisplayName(Has(export?.input) ? export.input : Has(analysis?.input) ? analysis.input : loc.input);
+            var title = new GUIContent(filename, filename);
+            var titleRect = EditorGUILayout.GetControlRect(false, 20, GUILayout.ExpandWidth(true));
+            if (Event.current.type == EventType.Repaint && Mathf.Abs(measuredWidth - titleRect.width) > .5f)
+            {
+                measuredWidth = titleRect.width;
+                Repaint();
+            }
+            if (Event.current.type == EventType.Repaint && EditorStyles.label.CalcSize(title).x > titleRect.width)
+            {
+                int keep = filename.Length;
+                while (keep > 10 && EditorStyles.label.CalcSize(title).x > titleRect.width)
+                {
+                    keep -= 2;
+                    title.text = filename.Substring(0, keep - 8) + "…" + filename.Substring(filename.Length - 8);
+                }
+            }
+            GUI.Label(titleRect, title);
             if (Has(error)) EditorGUILayout.HelpBox(error, MessageType.Warning);
             var s = analysis?.summary;
+            if (view == 0 && export != null) DrawExport();
             if (view == 0 && s != null)
+                diagnostics = EditorGUILayout.Foldout(diagnostics, T("Extraction details", "Подробности анализа"), true);
+            if (view == 0 && s != null && diagnostics)
             {
                 EditorGUILayout.LabelField(T("Extraction", "Извлечение и анализ"), EditorStyles.boldLabel);
-                using (new EditorGUILayout.HorizontalScope()) { Metric(T("Found shaders", "Найдено шейдеров"), N(s.discovered_shaders)); Metric(T("Selected", "Обработано"), N(s.shaders)); Metric(T("Excluded", "Исключено"), N(s.excluded_shaders)); }
-                using (new EditorGUILayout.HorizontalScope()) { Metric("DXBC", N(s.unique_formats?.DXBC ?? 0)); Metric(T("Materials", "Материалы"), N(s.materials)); Metric(T("Extraction errors", "Ошибки извлечения"), N(s.errors)); }
-                using (new EditorGUILayout.HorizontalScope()) { Metric(T("Parsed IR", "Разобрано IR"), N(s.ir_status?.PARSED ?? 0)); Metric(T("Matched bindings", "Привязки MATCHED"), N(s.variant_bindings?.MATCHED ?? 0)); Metric(T("Decoded parameters", "Блоки параметров"), N(s.entry_formats?.PARAMETERS_DECODED ?? 0)); }
+                MetricRow(T("Found shaders", "Найдено шейдеров"), N(s.discovered_shaders), T("Selected", "Обработано"), N(s.shaders), T("Excluded", "Исключено"), N(s.excluded_shaders));
+                MetricRow("DXBC", N(s.unique_formats?.DXBC ?? 0), T("Materials", "Материалы"), N(s.materials), T("Extraction errors", "Ошибки извлечения"), N(s.errors));
+                MetricRow(T("Parsed IR", "Разобрано IR"), N(s.ir_status?.PARSED ?? 0), T("Matched bindings", "Привязки MATCHED"), N(s.variant_bindings?.MATCHED ?? 0), T("Decoded parameters", "Блоки параметров"), N(s.entry_formats?.PARAMETERS_DECODED ?? 0));
                 if (s.variant_bindings != null && (s.variant_bindings.UNRESOLVED > 0 || s.variant_bindings.AMBIGUOUS > 0)) EditorGUILayout.HelpBox(T("Unresolved / ambiguous bindings: ", "Неразрешённые / неоднозначные привязки: ") + s.variant_bindings.UNRESOLVED + " / " + s.variant_bindings.AMBIGUOUS, MessageType.Warning);
             }
-            else if (view == 0) EditorGUILayout.HelpBox(T("Analysis report unavailable. Extraction metrics are not shown.", "Отчёт анализа недоступен. Метрики извлечения не показаны."), MessageType.Info);
-            if (export != null) { if (view == 0) DrawExport(); else DrawList(); }
+            else if (view == 0 && s == null) EditorGUILayout.HelpBox(T("Analysis report unavailable. Extraction metrics are not shown.", "Отчёт анализа недоступен. Метрики извлечения не показаны."), MessageType.Info);
+            if (export != null) { if (view != 0) DrawList(); }
             else EditorGUILayout.HelpBox(T("No project export report loaded. Extraction is not proof of ShaderLab recovery.", "Отчёт экспорта не загружен. Извлечение не означает восстановление ShaderLab."), MessageType.Info);
-            EditorGUILayout.EndScrollView();
+            GUILayout.EndVertical();
+            GUILayout.EndScrollView();
         }
         private void DrawExport()
         {
@@ -314,23 +367,37 @@ namespace ShaderReforge.Editor
             EditorGUILayout.LabelField(T("ShaderLab recovery", "Восстановление ShaderLab"), EditorStyles.boldLabel);
             int[] counts = Statuses.Select(k => rows.Count(r => r.status == k)).Concat(new[] { rows.Count(r => !Statuses.Contains(r.status)) }).ToArray();
             int recovered = counts.Take(4).Sum();
-            using (new EditorGUILayout.HorizontalScope())
-            { Metric(T("Exported candidates", "Экспортировано кандидатов"), N(recovered) + " / " + N(export.selected)); Metric(T("Coverage", "Покрытие"), export.selected == 0 ? "—" : ((double)recovered / export.selected).ToString("P1")); Metric(T("Planned GPU stages", "GPU-стадии к проверке"), N(rows.Sum(x => x.stages))); }
+            MetricRow(T("Exported candidates", "Экспортировано кандидатов"), N(recovered) + " / " + N(export.selected), T("Export rate", "Доля экспорта"), export.selected == 0 ? "—" : ((double)recovered / export.selected).ToString("P1"), T("Blocked", "Заблокировано"), N(counts[4]));
             EditorGUILayout.LabelField(T("Selected / excluded: ", "Обработано / исключено: ") + N(export.selected) + " / " + N(export.excluded), EditorStyles.miniLabel);
-            Bar(counts, Colors.Concat(new[] { Color.gray }).ToArray());
+            GUILayout.Space(4);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                GUILayout.Space(9);
+                Bar(counts, Colors.Concat(new[] { Color.gray }).ToArray());
+                GUILayout.Space(9);
+            }
+            GUILayout.Space(4);
             for (int i = 0; i < counts.Length; i++)
             {
                 if (counts[i] == 0) continue;
                 using (new EditorGUILayout.HorizontalScope())
                 {
-                    var rect = GUILayoutUtility.GetRect(9, 9, GUILayout.Width(9)); if (Event.current.type == EventType.Repaint) EditorGUI.DrawRect(rect, i < Colors.Length ? Colors[i] : Color.gray);
+                    GUILayout.Space(6);
+                    var rect = GUILayoutUtility.GetRect(14, 18, GUILayout.Width(14));
+                    if (Event.current.type == EventType.Repaint)
+                    {
+                        Handles.BeginGUI();
+                        using (new Handles.DrawingScope(i < Colors.Length ? Colors[i] : Color.gray))
+                            Handles.DrawSolidDisc(rect.center, Vector3.forward, 4f);
+                        Handles.EndGUI();
+                    }
                     EditorGUILayout.LabelField(i < Statuses.Length ? Label(Statuses[i]) : T("Unknown", "Неизвестно"));
                     if (GUILayout.Button(N(counts[i]), GUILayout.Width(62))) { int next = i < Statuses.Length ? i + 1 : 0; Defer(() => { filter = next; search = ""; page = 0; expanded = null; view = 1; scroll = Vector2.zero; }); }
                 }
             }
             int missingPlans = rows.Count(x => x.status != "BLOCKED" && !x.planLoaded);
             if (missingPlans > 0) EditorGUILayout.HelpBox(T("Plans unavailable for ", "Недоступны планы для шейдеров: ") + missingPlans + T(" shaders; stage total may be incomplete.", "; число стадий может быть неполным."), MessageType.Warning);
-            EditorGUILayout.HelpBox(T("Candidates are generated source, not a Unity compilation or visual equivalence result. Planned stages are not passed tests.", "Кандидаты — сгенерированный исходник, а не результат компиляции Unity или визуального A/B. Запланированные стадии не являются пройденными тестами."), MessageType.Info);
+            EditorGUILayout.HelpBox(T("Click a count to inspect shaders. Partial exports can fail on missing keyword combinations. Check compilation in Unity.", "Нажмите на число для просмотра списка. Частичные шейдеры могут не компилироваться при недостающих комбинациях ключевых слов. Проверьте результат в Unity."), MessageType.Info);
             var groups = rows.Where(r => r.status == "BLOCKED").GroupBy(r => r.reason ?? "").OrderByDescending(g => g.Count()).ThenBy(g => g.Key).ToArray();
             if (groups.Length > 0)
             {
@@ -340,7 +407,7 @@ namespace ShaderReforge.Editor
                     foreach (var g in groups)
                     {
                         using (new EditorGUILayout.HorizontalScope())
-                        { EditorGUILayout.LabelField(Reason(g.Key), wrap); if (GUILayout.Button(N(g.Count()), GUILayout.Width(42))) Defer(() => { filter = 5; search = g.Key; page = 0; expanded = null; view = 1; scroll = Vector2.zero; }); }
+                        { EditorGUILayout.LabelField(Reason(g.Key), wrap, GUILayout.MinWidth(40), GUILayout.ExpandWidth(true)); if (GUILayout.Button(N(g.Count()), GUILayout.Width(42))) Defer(() => { filter = 5; search = g.Key; page = 0; expanded = null; view = 1; scroll = Vector2.zero; }); }
                         Bar(new[] { g.Count(), counts[4] - g.Count() }, new[] { Colors[4], new Color(.5f,.5f,.5f,.20f) });
                     }
             }
@@ -352,8 +419,8 @@ namespace ShaderReforge.Editor
             using (new EditorGUILayout.HorizontalScope())
             {
                 EditorGUI.BeginChangeCheck();
-                string nextSearch = EditorGUILayout.TextField(search);
-                int nextFilter = EditorGUILayout.Popup(filter, new[] { T("All statuses", "Все статусы") }.Concat(Statuses.Select(Label)).ToArray(), GUILayout.Width(185));
+                string nextSearch = EditorGUILayout.TextField(search, GUILayout.MinWidth(36), GUILayout.ExpandWidth(true));
+                int nextFilter = EditorGUILayout.Popup(filter, new[] { T("All statuses", "Все статусы") }.Concat(Statuses.Select(Label)).ToArray(), GUILayout.Width(Mathf.Min(185, ContentWidth * .4f)));
                 if (EditorGUI.EndChangeCheck()) Defer(() => { search = nextSearch; filter = nextFilter; page = 0; expanded = null; });
                 if (GUILayout.Button(T("Reset", "Сброс"), GUILayout.Width(62))) Defer(() => { search = ""; filter = 0; page = 0; expanded = null; });
             }
@@ -361,7 +428,7 @@ namespace ShaderReforge.Editor
             int pages = Math.Max(1, (visible.Length + PageSize - 1) / PageSize); page = Mathf.Clamp(page, 0, pages - 1);
             using (new EditorGUILayout.HorizontalScope())
             {
-                EditorGUILayout.LabelField(N(visible.Length) + T(" shaders", " шейдеров"));
+                EditorGUILayout.LabelField(N(visible.Length) + T(" shaders", " шейдеров"), GUILayout.MinWidth(60), GUILayout.ExpandWidth(true));
                 using (new EditorGUI.DisabledScope(page == 0)) if (GUILayout.Button("‹", GUILayout.Width(30))) Defer(() => { page--; expanded = null; });
                 GUILayout.Label((page+1) + " / " + pages, GUILayout.Width(64));
                 using (new EditorGUI.DisabledScope(page + 1 >= pages)) if (GUILayout.Button("›", GUILayout.Width(30))) Defer(() => { page++; expanded = null; });
@@ -376,8 +443,8 @@ namespace ShaderReforge.Editor
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     var rect = GUILayoutUtility.GetRect(8, 8, GUILayout.Width(8)); if (Event.current.type == EventType.Repaint) EditorGUI.DrawRect(rect, ColorFor(r.status));
-                    EditorGUILayout.LabelField(r.original ?? "?", wrap);
-                    if (GUILayout.Button(Label(r.status), GUILayout.Width(185))) Defer(() => expanded = expanded == r ? null : r);
+                    EditorGUILayout.LabelField(r.original ?? "?", wrap, GUILayout.MinWidth(40), GUILayout.ExpandWidth(true));
+                    if (GUILayout.Button(Label(r.status), GUILayout.Width(Mathf.Min(185, ContentWidth * .4f)))) Defer(() => expanded = expanded == r ? null : r);
                 }
                 if (Has(r.reason)) EditorGUILayout.LabelField(Reason(r.reason), smallWrap);
                 if (r.declared > 0)

@@ -19,10 +19,10 @@ namespace ShaderReforge.Editor
         private readonly Queue<Job> jobs = new Queue<Job>();
         private readonly List<string> exports = new List<string>();
         private readonly List<RecoveryDashboard.Location> dashboardReports = new List<RecoveryDashboard.Location>();
-        private string output = "", python = "", external = "", search = "", inputFilter = "";
+        private string output = "", python = "", external = "", search = "";
         private string log = "", result = "", activity = "", resolvedPython = "", pythonSetting;
         private string selectionFile, runOutput;
-        private bool exportProject = true, partial, modern, settings, showLog, legacyExport;
+        private bool exportProject = true, partial = true, modern = true, settings, showLog, legacyExport;
         private bool excludeKnown = true, excludePostprocessing = true;
         private int completed, failures, totalJobs;
         private Vector2 scroll, logScroll;
@@ -31,6 +31,10 @@ namespace ShaderReforge.Editor
         private Action<int, string> finished;
         private readonly StringBuilder response = new StringBuilder();
         private bool jsonResponse;
+        private float fraction;
+        private double started;
+        private bool selective;
+        private bool technical;
         private bool windowVisible;
 
         [Serializable] private sealed class Discovery { public Input[] inputs; public string[] errors; }
@@ -138,21 +142,19 @@ namespace ShaderReforge.Editor
             windowVisible = true;
             if (Event.current.type == EventType.Layout) Poll();
             EditorGUILayout.LabelField("ShaderReforge", EditorStyles.boldLabel);
-            EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.8", EditorStyles.miniLabel);
+            EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.14", EditorStyles.miniLabel);
             using (new EditorGUI.DisabledScope(process != null))
             {
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     if (GUILayout.Button("Open File…"))
                         OpenInputs(new[] { EditorUtility.OpenFilePanel("Open Unity file", "", "") });
-                    if (GUILayout.Button("Open Folder…"))
-                        OpenInputs(new[] { EditorUtility.OpenFolderPanel("Scan folder", "", "") });
-                    if (GUILayout.Button("Clear", GUILayout.Width(60))) inputs.Clear();
+                    if (GUILayout.Button("Clear", GUILayout.Width(60))) { inputs.Clear(); result = ""; search = ""; }
                 }
                 var drop = GUILayoutUtility.GetRect(0, 35, GUILayout.ExpandWidth(true));
-                GUI.Box(drop, "Drop Unity files or folders here");
+                GUI.Box(drop, "Drop one AssetBundle or Unity file here");
                 var evt = Event.current;
-                if (drop.Contains(evt.mousePosition) && (evt.type == EventType.DragUpdated || evt.type == EventType.DragPerform))
+                if (process == null && drop.Contains(evt.mousePosition) && (evt.type == EventType.DragUpdated || evt.type == EventType.DragPerform))
                 {
                     DragAndDrop.visualMode = DragAndDropVisualMode.Copy;
                     if (evt.type == EventType.DragPerform)
@@ -162,26 +164,38 @@ namespace ShaderReforge.Editor
                     }
                     evt.Use();
                 }
-                inputFilter = EditorGUILayout.TextField("Filter files", inputFilter);
-                using (new EditorGUILayout.HorizontalScope())
+                bool choose = GUILayout.Toolbar(selective ? 1 : 0, new[] { "All custom shaders", "Choose shaders" }) == 1;
+                if (choose && !selective && inputs.Count == 1 && inputs[0].outline == null && process == null)
+                    OpenContainer(inputs[0]);
+                selective = choose;
+                if (selective && inputs.Count == 1)
                 {
-                    search = EditorGUILayout.TextField("Find objects in open files", search);
-                    if (GUILayout.Button("Search", GUILayout.Width(75)))
-                        SearchOpenFiles();
+                    using (new EditorGUILayout.HorizontalScope())
+                    {
+                        search = EditorGUILayout.TextField("Shader name or ID", search);
+                        if (GUILayout.Button("Find", GUILayout.Width(60))) SearchOpenFiles();
+                        if (GUILayout.Button("Uncheck all", GUILayout.Width(95))) inputs[0].selected.Clear();
+                    }
                 }
             }
-
-            scroll = EditorGUILayout.BeginScrollView(scroll, GUILayout.MinHeight(120), GUILayout.ExpandHeight(true));
+            scroll = EditorGUILayout.BeginScrollView(scroll, GUILayout.MinHeight(95), GUILayout.ExpandHeight(true));
             using (new EditorGUI.DisabledScope(process != null))
-                foreach (var input in inputs.Where(i => Contains(i.path, inputFilter) || Contains(i.format, inputFilter)))
-                    DrawInput(input);
+            {
+                if (inputs.Count == 0) EditorGUILayout.HelpBox("Open a file to recover its shaders.", MessageType.Info);
+                foreach (var input in inputs)
+                {
+                    EditorGUILayout.LabelField(Path.GetFileName(input.path), EditorStyles.boldLabel);
+                    if (selective) DrawInput(input);
+                    else EditorGUILayout.HelpBox("Recover all matching shaders. Switch to Choose shaders to check individual names.", MessageType.Info);
+                }
+            }
             EditorGUILayout.EndScrollView();
 
             var loadable = inputs.Count(i => i.format != "Unrecognized");
             var selected = inputs.Sum(i => i.selected.Count);
             using (new EditorGUI.DisabledScope(process != null))
             {
-                settings = EditorGUILayout.Foldout(settings, "Python and export options", true);
+                settings = EditorGUILayout.Foldout(settings, "Advanced settings", true);
                 if (settings)
                 {
                     output = PathField("Output directory", output, true);
@@ -202,6 +216,7 @@ namespace ShaderReforge.Editor
                         }
                     }
                 }
+                if (settings) {
                 EditorGUI.BeginChangeCheck();
                 excludeKnown = EditorGUILayout.ToggleLeft("Exclude known Unity built-in shaders", excludeKnown);
                 excludePostprocessing = EditorGUILayout.ToggleLeft("Exclude Unity PostProcessing shaders", excludePostprocessing);
@@ -210,22 +225,17 @@ namespace ShaderReforge.Editor
                     EditorPrefs.SetBool(Pref + "ExcludeKnown", excludeKnown);
                     EditorPrefs.SetBool(Pref + "ExcludePostprocessing", excludePostprocessing);
                 }
-                EditorGUILayout.LabelField("Filters apply to Decompile All only (name-based).", EditorStyles.miniLabel);
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    using (new EditorGUI.DisabledScope(selected == 0))
-                        if (GUILayout.Button($"Decompile Selected ({selected})")) StartDecompile(false);
-                    using (new EditorGUI.DisabledScope(loadable == 0))
-                        if (GUILayout.Button($"Decompile All ({loadable} files)")) StartDecompile(true);
+                EditorGUILayout.LabelField("Exclusions apply to All custom shaders only.", EditorStyles.miniLabel);
                 }
+                using (new EditorGUI.DisabledScope(loadable == 0 || (selective && selected == 0)))
+                    if (GUILayout.Button(selective ? $"Recover checked shaders ({selected})" : "Recover all custom shaders", GUILayout.Height(30)))
+                        StartDecompile(!selective);
             }
-            bool busy = process != null;
-            using (new EditorGUI.DisabledScope(!busy))
+            if (process != null)
             {
-                EditorGUI.ProgressBar(EditorGUILayout.GetControlRect(),
-                    busy ? Mathf.PingPong((float)EditorApplication.timeSinceStartup * .55f, 1f) : 0f,
-                    busy ? activity : "Idle");
-                if (GUILayout.Button("Cancel") && busy) Cancel();
+                EditorGUI.ProgressBar(EditorGUILayout.GetControlRect(false, 22), fraction,
+                    activity + "   " + (int)(EditorApplication.timeSinceStartup - started) + " s");
+                if (GUILayout.Button("Cancel")) Cancel();
             }
             EditorGUILayout.HelpBox(string.IsNullOrEmpty(result) ? "Ready." : result, MessageType.Info);
             using (new EditorGUILayout.HorizontalScope())
@@ -239,7 +249,7 @@ namespace ShaderReforge.Editor
                 using (new EditorGUI.DisabledScope(!hasExport))
                     if (GUILayout.Button("Open recovered shaders") && hasExport) EditorUtility.RevealInFinder(Path.GetDirectoryName(exports[0]));
             }
-            if (GUILayout.Button("Recovery results / Результаты восстановления")) RecoveryDashboard.Open();
+            if (GUILayout.Button("View recovery results")) RecoveryDashboard.Open();
             showLog = EditorGUILayout.Foldout(showLog, "Log", true);
             if (showLog)
             {
@@ -249,18 +259,14 @@ namespace ShaderReforge.Editor
             }
         }
 
-        private static bool Contains(string value, string filter) =>
-            string.IsNullOrEmpty(filter) || (value ?? "").IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0;
-
         private void DrawInput(Input input)
         {
-            bool open = EditorGUILayout.Foldout(input.open, $"{Path.GetFileName(input.path)}   [{input.format}]", true);
-            if (open && !input.open && input.outline == null) OpenContainer(input);
-            input.open = open;
-            if (!open) return;
             using (new EditorGUI.IndentLevelScope())
             {
-                EditorGUILayout.LabelField(input.path, EditorStyles.miniLabel);
+                if (input.outline == null && process == null && GUILayout.Button("List shaders")) OpenContainer(input);
+                technical = EditorGUILayout.Foldout(technical, "Reader details", true);
+                if (technical)
+                {
                 if (input.outline == null || input.outline.reader != "UnityPy")
                 {
                     if (input.format != "Unrecognized" && GUILayout.Button("Read with optional UnityPy", GUILayout.Width(185)))
@@ -279,21 +285,13 @@ namespace ShaderReforge.Editor
                     OpenContainer(input);
                 }
                 var outline = input.outline;
-                if (outline == null) return;
-                EditorGUILayout.LabelField($"{outline.format} v{outline.version}   Unity {outline.unity}   Blocks: {outline.compressionLabel}", EditorStyles.miniLabel);
-                if (!string.IsNullOrEmpty(outline.metadataCompression))
-                    EditorGUILayout.LabelField("Directory compression: " + outline.metadataCompression, EditorStyles.miniLabel);
-                foreach (var node in outline.files)
+                if (outline != null) EditorGUILayout.LabelField(outline.format + " - Unity " + outline.unity);
+                }
+                if (input.outline == null) return;
+                foreach (var node in input.outline.files)
                 {
-                    if (!node.serialized)
-                    {
-                        EditorGUILayout.LabelField($"{node.name}   Resource stream   {node.size:N0} bytes", EditorStyles.miniLabel);
-                        continue;
-                    }
-                    bool expanded = EditorGUILayout.Foldout(node.open, $"{node.name}   Serialized file", true);
-                    if (expanded && !node.open && node.objects == null) ReadObjects(input, node, 0);
-                    node.open = expanded;
-                    if (expanded) DrawNode(input, node);
+                    if (!node.serialized || node.objects == null) continue;
+                    if (node.objects.total > 0) DrawNode(input, node);
                 }
             }
         }
@@ -308,10 +306,12 @@ namespace ShaderReforge.Editor
                     return;
                 }
                 var page = node.objects;
-                EditorGUILayout.LabelField($"Unity {page.unity}   Serialized v{page.version}   {page.target}   TypeTree: {page.typeTree}", EditorStyles.miniLabel);
+                EditorGUILayout.LabelField(node.name, EditorStyles.miniLabel);
                 using (new EditorGUILayout.HorizontalScope())
                 {
-                    if (GUILayout.Button("Search this file", GUILayout.Width(115))) ReadObjects(input, node, 0);
+                    if (GUILayout.Button("Check page", GUILayout.Width(100)))
+                        foreach (var shader in page.objects.Where(x => x.classId == 48))
+                            input.selected[node.name + "\0" + shader.id] = new Selection { file = node.name, id = shader.id };
                     using (new EditorGUI.DisabledScope(node.page == 0))
                         if (GUILayout.Button("Previous", GUILayout.Width(70))) ReadObjects(input, node, node.page - 1);
                     using (new EditorGUI.DisabledScope((node.page + 1L) * page.pageSize >= page.total))
@@ -358,16 +358,20 @@ namespace ShaderReforge.Editor
         {
             paths = paths.Where(p => !string.IsNullOrEmpty(p)).ToArray();
             if (paths.Length == 0) return;
+            if (paths.Length != 1 || !File.Exists(paths[0])) { result = "Choose one file at a time."; return; }
             RunJson<Discovery>("Scanning files…", "discover " + string.Join(" ", paths.Select(Quote)), value =>
             {
-                foreach (var input in value.inputs)
-                    if (!inputs.Any(old => string.Equals(old.path, input.path, Application.platform == RuntimePlatform.WindowsEditor ?
-                        StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
-                    {
-                        input.selected = new Dictionary<string, Selection>();
-                        inputs.Add(input);
-                    }
-                result = $"{inputs.Count} inputs";
+                inputs.Clear();
+                search = "";
+                var input = value.inputs.FirstOrDefault();
+                if (input != null)
+                {
+                    input.selected = new Dictionary<string, Selection>();
+                    input.open = true;
+                    inputs.Add(input);
+                    result = input.format;
+                    if (selective && input.format != "Unrecognized") OpenContainer(input);
+                }
                 if (value.errors.Length > 0) result += "\n" + string.Join("\n", value.errors.Take(8));
             });
         }
@@ -376,16 +380,20 @@ namespace ShaderReforge.Editor
             command + (input.fallback ? " --reader unitypy" : "") + " -- " + Quote(input.path);
 
         private void OpenContainer(Input input) =>
-            RunJson<Outline>("Reading container directory…", BrowseArgs("outline", input), value => input.outline = value);
+            RunJson<Outline>("Reading container directory…", BrowseArgs("outline", input), value => {
+                input.outline = value;
+                foreach (var node in value.files) node.open = node.serialized;
+                SearchOpenFiles();
+            });
 
         private void SearchOpenFiles()
         {
             var open = new Queue<(Input input, Node node)>(inputs.SelectMany(i => (i.outline?.files ?? Array.Empty<Node>())
                 .Where(n => i.open && n.open && n.serialized).Select(n => (i, n))));
-            if (open.Count == 0) { result = "Expand a serialized file to search its objects."; return; }
+            if (open.Count == 0) { if (inputs.Count == 1 && inputs[0].outline == null) OpenContainer(inputs[0]); else result = "No serialized files."; return; }
             void Next()
             {
-                if (open.Count == 0) return;
+                if (open.Count == 0) { result = "Matching shaders: " + inputs.Sum(i => i.outline.files.Sum(n => n.objects?.total ?? 0)); return; }
                 var (input, node) = open.Dequeue();
                 ReadObjects(input, node, 0, Next);
             }
@@ -394,7 +402,7 @@ namespace ShaderReforge.Editor
 
         private void ReadObjects(Input input, Node node, int page, Action next = null) =>
             RunJson<ObjectPage>("Indexing serialized objects…",
-                BrowseArgs($"objects --node {node.index} --page {page} --query=" + Quote(search.Trim()), input),
+                BrowseArgs($"objects --node {node.index} --page {page} --query=" + Quote("shader:" + search.Trim()), input),
                 value => { node.page = page; node.objects = value; next?.Invoke(); });
 
         private void ReadDetails(Input input, Node node, AssetObject item) =>
@@ -462,7 +470,7 @@ namespace ShaderReforge.Editor
                 }
                 catch (System.ComponentModel.Win32Exception) { }
             }
-            throw new InvalidOperationException("Python 3.10 or newer was not found. Set the path to python.exe under Python and export options.");
+            throw new InvalidOperationException("Python 3.10 or newer was not found. Set the path to python.exe under Advanced settings.");
         }
 
         private static bool IsWithin(string path, string folder) =>
@@ -512,7 +520,7 @@ namespace ShaderReforge.Editor
             DeleteSelection();
             if (jobs.Count == 0)
             {
-                result = $"Processed {completed} inputs   {failures} partial or failed   {exports.Count} project exports";
+                result = $"Recovery finished - {exports.Count} exports - {failures} incomplete runs";
                 var reports = dashboardReports.ToArray();
                 if (reports.Length > 0) RecoveryDashboard.RememberRun(reports);
                 if (exports.Count > 0) EditorApplication.delayCall += () => AssetDatabase.Refresh();
@@ -542,7 +550,7 @@ namespace ShaderReforge.Editor
             if (job.fallback) args.Append(" --reader unitypy");
             if (external.Length > 0) args.Append(" --decompiler ").Append(Quote(Path.GetFullPath(external)));
             int exportStart = exports.Count;
-            StartProcess("shaderreforge.py", args.ToString(), $"Decompiling input {completed + 1}/{totalJobs}", false,
+            StartProcess("shaderreforge.py", args.ToString(), "Reading shader programs", false,
                 (exit, _) => {
                     var exportPath = exports.Skip(exportStart).LastOrDefault();
                     dashboardReports.Add(new RecoveryDashboard.Location { input = job.source,
@@ -577,11 +585,12 @@ namespace ShaderReforge.Editor
             }
             var info = PythonProcess(resolvedPython, "-B -u -X utf8 " + Quote(entry) + " " + args);
             info.WorkingDirectory = core;
+            if (!json) info.EnvironmentVariables["SR_PROGRESS"] = "1";
             response.Clear();
             jsonResponse = json;
             var queue = new ConcurrentQueue<(string, bool)>();
             pending = queue;
-            activity = label;
+            activity = label; started = EditorApplication.timeSinceStartup; fraction = 0;
             finished = callback;
             var child = new Process { StartInfo = info };
             child.OutputDataReceived += (_, e) => { if (e.Data != null) queue.Enqueue((e.Data, false)); };
@@ -631,6 +640,14 @@ namespace ShaderReforge.Editor
                     response.AppendLine(item.line);
                 else
                 {
+                    if (item.line.StartsWith("SR_EXPORT ") || item.line.StartsWith("SR_READ ")) {
+                        var parts = item.line.Split(' ');
+                        if (parts.Length == 3 && int.TryParse(parts[1], out int done) && int.TryParse(parts[2], out int total) && total > 0) {
+                            fraction = (float)done / total;
+                            activity = (parts[0] == "SR_READ" ? "Reading shaders" : "Writing ShaderLab") + $"   {done} / {total}";
+                        }
+                        continue;
+                    }
                     log += item.line + "\n";
                     if (item.line.StartsWith(exportPrefix, StringComparison.Ordinal))
                         exports.Add(item.line.Substring(exportPrefix.Length).Trim());

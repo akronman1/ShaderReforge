@@ -1,5 +1,5 @@
 """Read-only UnityFS and embedded type trees. Native path: formats 17, 21, 22; optional UnityPy fallback."""
-import struct, lzma, json
+import os, struct, lzma, json
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
@@ -490,7 +490,13 @@ def native_objects(path, *, shader_filter=None, include_compute=False, include_m
             except ValueError as ex:
                 yield filename,0,0,'',None,None,str(ex)
                 continue
+            progress=os.getenv('SR_PROGRESS')
+            total=sum(row[2]==48 for row in index.objects.values()) if progress else 0
+            current=0
             for pid,(offset,size,cl,tr) in index.objects.items():
+                if total and cl==48:
+                    current+=1
+                    print('SR_READ',current,total,flush=True)
                 if not (cl==48 or (include_materials and cl==21) or (include_compute and cl==72)):continue
                 try:
                     if cl==48 and shader_filter is not None and tr is not None and size<=MAX_BLOCK:

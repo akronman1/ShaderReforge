@@ -2,7 +2,7 @@
 
 Инструмент Unity Editor для восстановления HLSL и ShaderLab из скомпилированных DXBC-шейдеров.
 
-**Версия:** 0.7.0-preview-public.9  
+**Версия:** 0.7.0-preview-public.14<br>
 **Требования:** Unity 2022.3, Python 3.10+, Git (для установки через Git).
 
 [English](README.md) · [История изменений](CHANGELOG.md) · [Техническая справка](docs/REFERENCE.md)
@@ -28,8 +28,8 @@ https://github.com/akronman1/ShaderReforge.git?path=/Assets/ShaderReforge
 ## Использование
 
 1. Откройте **Tools → ShaderReforge**.
-2. Выберите файл или папку.
-3. Нажмите **Decompile Selected** или **Decompile All**.
+2. Откройте один файл или перетащите его в окно.
+3. Нажмите **Recover all custom shaders** или выберите **Choose shaders**, отметьте нужные имена и нажмите **Recover checked shaders**. Частичные варианты включены по умолчанию в Advanced settings.
 4. Посмотрите результат в **Tools → ShaderReforge Results**.
 
 При экспорте в проект шейдеры сохраняются в `Assets/RecoveredShaders/`. Проверенный профиль современной реконструкции — Unity 2022.3.22f1, Windows D3D11, Built-in RP.
