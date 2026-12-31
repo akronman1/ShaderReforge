@@ -776,6 +776,27 @@ def empty_stage_ir(path,sha):
     blob=Path(path).read_bytes();need(hashlib.sha256(blob).hexdigest()==sha,'empty stage DXBC hash mismatch')
     return analyze(blob)
 
+def check_tessellation_instancing(stages,irs):
+    from tess_research import sig,signature_key
+    need([v['stage'] for v in stages]==['progVertex','progFragment','progHull','progDomain'] and
+         all(v.get('modern_qualification')==QUALIFICATION and INSTANCING_KEY in v['keywords_from_pass']
+             for v in stages),'tessellation instancing requires four qualified instance stages')
+    vs,ps,hs,ds=irs
+    def ids(ir,out=False):
+        return [signature_key(x) for x in sig(ir,out) if x['semantic'].upper()=='SV_INSTANCEID']
+    inputs=ids(vs)
+    need(len(inputs)==1 and inputs[0][1:4]==(0,8,1) and inputs[0][-1]==1,'invalid vertex instance ID')
+    outputs=ids(ds,True)
+    need(len(outputs)==1 and outputs==ids(ps) and outputs[0][1:4]==(0,0,1) and outputs[0][-1]==1,
+         'incompatible domain instance ID')
+    for v in stages[2:]:
+        b=v['bindings']
+        cbs=[cb for cb in b.get('m_ConstantBuffers',[]) if cb['resolved_name']=='UnityInstancing_PerDraw0']
+        need(len(cbs)==1 and sum(x['resolved_name']=='UnityInstancing_PerDraw0' for x in b.get('m_ConstantBufferBindings',[]))==1,
+             'missing tessellation instance matrices')
+        instancing_layout(cbs[0])
+
+
 def check_projected_link(vertex_ir,fragment_ir):
     """Check actual DXBC VS/PS interface for inferred research pairs."""
     from tess_research import sig,check_link
@@ -952,12 +973,27 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
             context(phase="domain",subshader=si,passIndex=pi,stages=sorted({v["stage"] for v in variants}))
             projection=[]
             domain,fixed,groups=plan(pa,variants,allow_sparse,allow_native,qualified_shortcuts=qualified_shortcuts,experimental_local_flags=is_modern,projection_records=projection if is_modern else None)
+            reused={}
             if is_modern and not geometry and not tessellation:
                 def source_ir(v):
                     sha=v['candidates'][0]['sha256'];path=(root/report['unique_programs'][sha]['file']).resolve()
                     need(path.is_relative_to(root.resolve()) and path.is_file(),'projection DXBC unavailable')
                     return empty_stage_ir(str(path),sha)
                 for vs,ps in domain.values():check_projected_link(source_ir(vs),source_ir(ps))
+                if projection and not source_probe and allow_sparse and qualified_shortcuts and allow_native:
+                    from variant_export import orl_vertexlight_pairs
+                    rec=projection[0]
+                    for k,(vs,ps) in orl_vertexlight_pairs(parsed,pa,variants,domain,rec).items():
+                        try:check_projected_link(source_ir(vs),source_ir(ps))
+                        except Blocked:continue
+                        reused[k]=(vs,ps)
+                    if reused:
+                        domain.update(reused)
+                        left=[state for state in rec['unmatchedKeywords'] if frozenset(state) not in reused]
+                        rec.update(combinedCount=len(domain),projectionBeforeReuse=rec['qualification'],
+                                   qualification='INFERRED_ORL_VERTEXLIGHT_REUSE',reusedVertexCount=len(reused),
+                                   reusedVertexKeywords=sorted(sorted(k) for k in reused),unmatchedKeywords=left)
+                        if not left:del rec['missingStage']
             if projection:
                 native_records.append({'subshader':si,'passIndex':pi,'model':['INFERRED_STAGE_PAIRING'],**projection[0],'signatureCheck':'PASS'})
             if is_modern and any(f==1 for v in variants for f in v.get("modern_keyword_flags",{}).values()):
@@ -997,10 +1033,11 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                     if geometry:
                         gs=irs[4];check_link(sig(ds,True),[x for x in sig(gs) if x['semantic'].upper() not in ('SV_PRIMITIVEID','SV_GSINSTANCEID')]);check_link(sig(gs,True),sig(ps),True)
                     else:check_link(sig(ds,True),sig(ps),True)
-                    need(INSTANCING_KEY not in keywords,'tessellation instancing not qualified')
+                    if INSTANCING_KEY in keywords:
+                        check_tessellation_instancing(stages,irs)
                     need([signature_key(x) for x in patch_signature(hs,True)]==[signature_key(x) for x in patch_signature(ds,True)],'tessellation patch constant interface mismatch')
                     need(native_records is not None,'tessellation requires qualification record')
-                    rec={'subshader':si,'passIndex':pi,'model':['TRIANGULAR_TESSELLATION'],'qualification':'UNVERIFIED_TARGET_STAGE_INTERFACE'}
+                    rec={'subshader':si,'passIndex':pi,'model':['TRIANGULAR_TESSELLATION']+(['TESSELLATION_INSTANCING'] if INSTANCING_KEY in keywords else []),'qualification':'UNVERIFIED_TARGET_STAGE_INTERFACE'}
                     if rec not in native_records:native_records.append(rec)
                 if allow_native and not tessellation:
                     # Only inspect unusual stages; ordinary output remains identical.
@@ -1018,7 +1055,9 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                                 rec={'subshader':si,'passIndex':pi,'model':[f],'qualification':'UNVERIFIED_TARGET_STAGE_INTERFACE'}
                                 if rec not in native_records:native_records.append(rec)
                 if geometry and not tessellation:check_geometry_link(root,report,stages, bool(research_sources))
+                stage_starts=[]
                 for v,prefix in zip(stages,('FACSVert','FACSFrag','FACSHull','FACSDomain','FACSGeom') if tessellation else ('FACSVert','FACSFrag','FACSGeom')):
+                    stage_starts.append(len(code))
                     sha=v['candidates'][0]['sha256'];info=report['unique_programs'][sha]
                     context(phase='stage',subshader=si,passIndex=pi,keywords=sorted(keywords),stage=v['stage'],sha256=sha,profile=info.get('profile'),file=info.get('file'),native_reason=info.get('native_reason'),opcode_histogram=info.get('opcode_histogram',{}),bindings=v['bindings'])
                     need(info.get('validation',{}).get('status') not in ('COMPILE_FAILED','ERROR'),'FXC failed')
@@ -1075,15 +1114,16 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                     need(not (set(keywords)&{INSTANCING_KEY,'PROCEDURAL_INSTANCING_ON','DOTS_INSTANCING_ON','UNITY_SINGLE_PASS_STEREO','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON'}),'legacy stereo index outside desktop/multipass domain')
                 if INSTANCING_KEY in keywords:
                     remapped=referenced_instancing_remaps(used_builtins,code)
+                    stage_code=['\n'.join(code[i:j]) for i,j in zip(stage_starts,stage_starts[1:]+[len(code)])]
                     raw_safe=set();unsafe=set()
-                    for v,src in zip(stages,code):
+                    for v,src in zip(stages,stage_code):
                         reads=referenced_instancing_remaps(used_builtins,[src]);qualified=raw_instancing_remaps(v,reads);raw_safe.update(qualified);unsafe.update(reads-qualified)
                     instancing_branch_builtins.append(unsafe)
                     # Scope macro removal to the selected original branch. All Unity
                     # includes have already been expanded; direct indexed reads
                     # continue to use unity_Builtins2Array rather than these names.
                     if remapped:
-                        instancing_evidence.append({'keywords':sorted(keywords),'remappedGlobals':sorted(remapped),'stages':[{'stage':v['stage'],'sha256':v['candidates'][0]['sha256'],'remappedGlobals':sorted(referenced_instancing_remaps(used_builtins,[src])),'bindings':v['bindings']} for v,src in zip(stages,code)]})
+                        instancing_evidence.append({'keywords':sorted(keywords),'remappedGlobals':sorted(remapped),'stages':[{'stage':v['stage'],'sha256':v['candidates'][0]['sha256'],'remappedGlobals':sorted(referenced_instancing_remaps(used_builtins,[src])),'bindings':v['bindings']} for v,src in zip(stages,stage_code)]})
                     if raw_safe and not unsafe:code=['#undef '+n for n in sorted(raw_safe)]+code
                 marker='facs_validation_branch_'+hashlib.sha256((str(si)+':'+str(pi)+':'+','.join(sorted(keywords))).encode()).hexdigest()[:20] if len(domain)>1 else ''
                 markers[keywords]=marker
@@ -1112,9 +1152,10 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
             if validation_plan is not None:
                 validation_plan.append({'subshader':si,'passIndex':pi,'passCount':len(sub['m_Passes']),
                     'name':pa['m_State'].get('m_Name',''),
-                    **({'pairing':'PARTIAL_NESTED_STAGE_PROJECTION' if 'missingStage' in projection[0] else 'INFERRED_SHARED_STAGE_PROJECTION',
+                    **({'pairing':projection[0]['qualification'] if reused or 'missingStage' in projection[0] else 'INFERRED_SHARED_STAGE_PROJECTION',
                         'originalFullPairsVerified':False} if projection else {}),
                     'variants':[{'observed':sorted(k),'keywords':sorted(k&dynamic),'marker':markers[k],
+                                 **({'reusedVertexWithout':'VERTEXLIGHT_ON'} if k in reused else {}),
                                  **({'inferredPair':True} if projection else {}),
                                  **({'stageKeywords':[sorted(v['keywords_from_pass']) for v in stages]} if is_modern else {}),
                                  **{n:v['candidates'][0]['sha256'] for n,v in zip(('vertexSha256','fragmentSha256','hullSha256','domainSha256','geometrySha256') if tessellation else ('vertexSha256','fragmentSha256','geometrySha256'),stages)}}
@@ -1427,7 +1468,7 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
             write_shader_metadata(root/s['folder'], f, item, r, diagnostics,modern_rows.get(s['folder']))
             (f/'Recovery.json').write_text(json.dumps(item,indent=2,ensure_ascii=False),encoding='utf-8');items.append(item)
         summary={'export_version':'0.7.0-preview','observed_sparse_enabled':allow_sparse,'analysis_version':r.get('version'),'input':r['input'],'input_sha256':r['input_sha256'],'analysis':str(root),'selected':len(items),'excluded':len(r['excluded_shaders']),'statuses':dict(collections.Counter(i['status'] for i in items)),'shaders':items}
-        if modern_rows:summary['export_version']='0.7.0-preview-public.21'
+        if modern_rows:summary['export_version']='0.7.0-preview-public.24'
         if probe_source:summary.update(sourceVersionProbe=True,sourceSemantics='UNVALIDATED',runtimeQualification='NOT_RUN',stageOnly=True)
         if reused:summary['reused']=len(reused)
         if not items and target.exists():

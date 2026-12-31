@@ -142,7 +142,7 @@ namespace ShaderReforge.Editor
             windowVisible = true;
             if (Event.current.type == EventType.Layout) Poll();
             EditorGUILayout.LabelField("ShaderReforge", EditorStyles.boldLabel);
-            EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.21", EditorStyles.miniLabel);
+            EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.24", EditorStyles.miniLabel);
             using (new EditorGUI.DisabledScope(process != null))
             {
                 using (new EditorGUILayout.HorizontalScope())
@@ -218,7 +218,7 @@ namespace ShaderReforge.Editor
                 }
                 if (settings) {
                 EditorGUI.BeginChangeCheck();
-                excludeKnown = EditorGUILayout.ToggleLeft("Exclude known Unity built-in shaders", excludeKnown);
+                excludeKnown = EditorGUILayout.ToggleLeft(new GUIContent("Exclude known Unity built-in shaders", "Exact Unity 2022.3.22f1 names, including editor resources and legacy particle aliases. Choose shaders to recover a custom shader with a matching name."), excludeKnown);
                 excludePostprocessing = EditorGUILayout.ToggleLeft("Exclude Unity PostProcessing shaders", excludePostprocessing);
                 if (EditorGUI.EndChangeCheck())
                 {

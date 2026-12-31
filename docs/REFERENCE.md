@@ -177,3 +177,23 @@ Unknown layouts remain blocked. A passing stage check demonstrates successful ke
 A type 2 player parameter records the name and register of a single read-only buffer. The exporter checks each t-register against its shader model 5 DXBC declaration. A structured element has a stride of 4 to 2048 bytes divisible by four. Unity particle instances require the observed 56-byte stride. Other buffers use the stride declared by the program. Names can change between variants using the same register. Raw resources, UAVs, ambiguous slots and unrecognized layouts remain unsupported in this mapping.
 
 The two-matrix LOD layout uses 144 bytes per instance. It stores object-to-world and world-to-object at offsets 0 and 64 followed by two fade components at offset 128. This layout is independent of procedural visibility buffers. Compiling a variant does not verify how a renderer populates the buffers.
+
+## public.22 Built-in exclusions
+
+The catalog in `Assets/ShaderReforge/Core/selection.py` was collected from Unity 2022.3.22f1 on Windows with Built-in RP and Direct3D 11. The editor inventory was cross-checked against the Shader objects in unity_builtin_extra (196 unique names), unity default resources (6) and unity editor resources (92). Five legacy particle names are kept for compatibility. Editor-only resources cannot satisfy built-in player dependencies.
+
+Bulk recovery matches full names case-sensitively. Disable **Exclude known Unity built-in shaders** or use `--include-known` to include them. Explicit selection overrides this filter. The PostProcessing namespace has its own setting. Package shaders and custom shaders are not excluded by broad prefix rules. A custom shader with the same name as a built-in also matches.
+
+## public.23 Shared states and instanced tessellation
+
+In modern observed-only mode, PARTIAL_SHARED_STAGE_PROJECTION requires complete private keyword axes, shared states nested in one direction, and at most 4096 combined tuples. Each exported pair agrees on every shared keyword. SparseCoverage.json identifies the missing stage and rejected tuples. A qualified lighting shortcut may cover the domain within the existing 131072 expansion limit. Strict pairing is unchanged.
+
+Instanced tessellation requires qualified vertex, fragment, hull and domain records with INSTANCING_ON, an unsigned vertex instance ID, matching domain output and fragment input IDs, and a checked two-matrix UnityInstancing_PerDraw0 layout in both tessellation stages. The existing patch and stage interface checks still apply. Renderer buffer contents and visual equivalence require a scene test.
+
+## public.24 ORL ForwardBase
+
+The ORL 7.3.1 generator declares VERTEXLIGHT_ON separately for fragments in the PBR path. In the Win64 D3D11 research profile, the exporter recognizes the tested Standard, Standard Glass, Standard Foliage and Standard AudioLink Vertex Animation definitions by name, ORL inspector and INTERNAL_ShaderVersion 700. This marker alone cannot identify the exact generator release.
+
+Only an existing one-sided vertex gap on a directional lightmap with DIRLIGHTMAP_COMBINED can qualify. All four lighting keywords must be global. A complete pair must exist with only VERTEXLIGHT_ON removed. The fragment program comes from the requested state and must have the same bindings as the donor fragment. The vertex program comes from the donor. Both must pass the DXBC stage interface checks. Other missing states retain their guards.
+
+The validation plan records reusedVertexWithout per added pair and retains stageKeywords and original SHA-256 values. ExportReport.json lists reusedVertexKeywords. INFERRED_ORL_VERTEXLIGHT_REUSE is experimental. It does not prove original runtime selection or visual equivalence. Strict pairing and automatic A/B eligibility are unchanged.

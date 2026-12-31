@@ -369,6 +369,72 @@ def separate_forward_lights(pa,domain,scopes,fixed,groups):
 
 
 
+def orl_vertexlight_pairs(parsed,pa,variants,domain,record):
+    """Research only. ORL PBR adds VERTEXLIGHT_ON independently on the fragment stage.
+    Restrict reuse to the observed lightmapped family and retain the actual PS."""
+    if (record.get('missingStage')!='progVertex' or
+        parsed.get('m_CustomEditorName')!='ORL.ShaderInspector.InspectorGUI' or
+        parsed.get('m_Name') not in {'orels1/Standard','orels1/Standard Glass',
+            'orels1/Standard Foliage','orels1/Standard AudioLink Vertex Animation'}):
+        return {}
+    versions=[p.get('m_DefValue[0]') for p in parsed.get('m_PropInfo',{}).get('m_Props',[])
+              if p.get('m_Name')=='INTERNAL_ShaderVersion']
+    tags=pa.get('m_State',{}).get('m_Tags',{}).get('tags',[])
+    if isinstance(tags,dict):tags=tags.items()
+    pairs=((t['first'],t['second']) if isinstance(t,dict) else t for t in tags)
+    if versions!=[700] or [str(v).upper() for k,v in pairs if str(k).upper()=='LIGHTMODE']!=['FORWARDBASE']:
+        return {}
+    light='VERTEXLIGHT_ON'
+    required={'DIRECTIONAL','LIGHTMAP_ON','DIRLIGHTMAP_COMBINED',light}
+    if not required<=set(record['sharedKeywords']):return {}
+    vs,ps=(stage_table(variants,name) for name in ('progVertex','progFragment'))
+    vm,pm=stage_keys(vs),stage_keys(ps)
+    if any(light in k and 'LIGHTMAP_ON' in k for k in vs):return {}
+    recovered={}
+    for state in record['unmatchedKeywords']:
+        k=frozenset(state)
+        base=k-{light}
+        if not required<=k or base not in domain or k in domain:continue
+        vertex,original=domain[base]
+        fragment=ps.get(k&pm)
+        if fragment is None or vertex is not vs.get(base&vm) or original is not ps.get(base&pm):continue
+        if key(vertex)|key(fragment)!=k or fragment['bindings']!=original['bindings']:continue
+        if any(v.get('modern_keyword_flags',{}).get(name)!=0
+               for v in (vertex,fragment) for name in required&key(v)):continue
+        recovered[k]=(vertex,fragment)
+    return recovered
+
+
+def partial_shared_domain(variants):
+    """Only join complete private axes with a one-sided gap in shared states."""
+    require(variants and all(v.get('modern_qualification')==QUALIFICATION and 'modern_stage_mask' in v
+            and v['stage'] in ('progVertex','progFragment') for v in variants),'partial projection requires modern masks')
+    a,b=(stage_table(variants,stage) for stage in ('progVertex','progFragment'))
+    active=set().union(*a,*b)
+    ak,bk=(stage_keys(t)&active for t in (a,b))
+    shared=ak&bk
+    require(shared and ak-bk and bk-ak,'independent stage axes required')
+    left,right=({k&shared for k in t} for t in (a,b))
+    require(left<right or right<left,'shared gaps on both stages')
+    xs,ys=({k-shared for k in t} for t in (a,b))
+    require(len(left)*len(xs)==len(a) and len(right)*len(ys)==len(b),'incomplete private keyword axis')
+    require(len(left|right)*len(xs)*len(ys)<=4096,'oversized partial projection')
+    matched={}
+    holes=set()
+    for common in left|right:
+        for x in xs:
+            for y in ys:
+                key=common|x|y
+                if common in left and common in right:
+                    matched[key]=(a[common|x],b[common|y])
+                else:holes.add(key)
+    require(len(matched)>1 and set().union(*matched)==active,'partial projection loses active keywords')
+    record=dict(qualification='PARTIAL_SHARED_STAGE_PROJECTION',combinedCount=len(matched),
+                sharedKeywords=sorted(shared),missingStage='progVertex' if left<right else 'progFragment',
+                unmatchedKeywords=sorted(sorted(k) for k in holes))
+    return matched,set(matched)|holes,record
+
+
 def partial_stage_domain(variants):
     # One serialized stage must cover every active keyword.
     require(all(v.get('modern_qualification')==QUALIFICATION and 'modern_stage_mask' in v
@@ -407,9 +473,12 @@ def plan(pa, variants, allow_sparse=False, allow_native=False, *, qualified_shor
         if str(ex)!='unpaired desktop variants' or projection_records is None or not allow_sparse:raise
         try:domain=projected_desktop_domain(variants)
         except VariantError as failure:
-            if not (allow_native and experimental_local_flags and qualified_shortcuts
-                    and str(failure)=='stage projection lacks independent shared domain'):raise
-            partial,domain,record=partial_stage_domain(variants)
+            if not (allow_native and experimental_local_flags and qualified_shortcuts):raise
+            if str(failure)=='stage projection shared domains differ':
+                partial,domain,record=partial_shared_domain(variants)
+            elif str(failure)=='stage projection lacks independent shared domain':
+                partial,domain,record=partial_stage_domain(variants)
+            else:raise
         else:
             record=dict(qualification='INFERRED_SHARED_STAGE_PROJECTION_NOT_ORIGINAL_PAIRS',combinedCount=len(domain))
         projection_records.append(record)
@@ -426,8 +495,11 @@ def plan(pa, variants, allow_sparse=False, allow_native=False, *, qualified_shor
         elif projection_records is not None and allow_sparse and coupled_keywords(domain):
             # Native lighting expansion can add unrelated holes for dependent local toggles.
             # Prefer the smaller proven cover, preserving #error for every absent tuple.
-            fixed,groups,_=sparse_groups(domain,scopes,limit=131072,research_default=True)
-            if allow_native and qualified_shortcuts:
+            try:fixed,groups,_=sparse_groups(domain,scopes,limit=131072,research_default=True)
+            except VariantError as failure:
+                if not (allow_native and qualified_shortcuts and str(failure)=='sparse keyword expansion exceeds limit'):raise
+                fixed,groups=qualified_lighting_domain(pa,domain,scopes,allow_partial=True)
+            if allow_native and qualified_shortcuts and not any(s.startswith('native:') for s,_ in groups):
                 try:other=qualified_lighting_domain(pa,domain,scopes,allow_partial=True)
                 except VariantError:pass
                 else:

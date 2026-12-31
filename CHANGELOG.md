@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.0-preview-public.24
+
+- Recover additional ORL lightmapped ForwardBase combinations in experimental modern observed-sparse exports. Preserve the recorded fragment program and borrow the vertex program from the matching state without VERTEXLIGHT_ON.
+- Record reuse in ExportReport.json and ValidationPlan.json. Show the count in the Unity dashboard and retain inferred status.
+
+## 0.7.0-preview-public.23
+
+- Pair complete private vertex and fragment keyword axes across matching shared states in modern observed-only exports. Report unmatched tuples and keep explicit error branches.
+- Try qualified lighting shortcuts when a generic sparse layout exceeds the expansion cap.
+- Support instanced four-stage tessellation with checked instance IDs and Unity PerDraw0 matrices. Track emitted helper functions with their owning stage.
+
+## 0.7.0-preview-public.22
+
+- Expand the exact-name exclusion list to include 202 runtime and 92 editor shaders from Unity 2022.3.22f1. Keep five legacy particle aliases.
+- Keep explicit selection available and exclude editor-only names from built-in player dependency resolution.
+
 ## 0.7.0-preview-public.21
 
 - Decode type 2 buffer bindings from Unity 2022.3.22f1 D3D11 player subprograms. Verify structured SRV declarations and slot ownership against DXBC.

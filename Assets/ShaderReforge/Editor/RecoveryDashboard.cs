@@ -33,7 +33,7 @@ namespace ShaderReforge.Editor
             public Dependency[] dependencies;
             [NonSerialized] public int checkedStages, failedStages;
             [NonSerialized] public bool planFailed;
-            [NonSerialized] public int observed, declared, stages, inferred;
+            [NonSerialized] public int observed, declared, stages, inferred, reusedVertex;
             [NonSerialized] public bool missingVertex, missingFragment;
             [NonSerialized] public bool planLoaded;
             [NonSerialized] public string detailError, importDetails, assetPath;
@@ -47,7 +47,7 @@ namespace ShaderReforge.Editor
         [Serializable] private sealed class CoveragePass { public int observedCount, declaredCount; public string missingStage; }
         [Serializable] private sealed class Plan { public int version; public string shader, sourceSha256; public PlanPass[] passes; }
         [Serializable] private sealed class PlanPass { public int subshader, passCount, passIndex; public string name; public Variant[] variants; }
-        [Serializable] private sealed class Variant { public string[] keywords; public string marker, vertexSha256, fragmentSha256, geometrySha256, hullSha256, domainSha256; public bool inferredPair; }
+        [Serializable] private sealed class Variant { public string[] keywords; public string reusedVertexWithout, marker, vertexSha256, fragmentSha256, geometrySha256, hullSha256, domainSha256; public bool inferredPair; }
         private const string SessionKey = "ShaderReforge.RecoveryDashboard.Reports";
         private static readonly string[] Statuses = { "DESKTOP_CANDIDATE", "OBSERVED_ONLY_CANDIDATE", "INFERRED_STAGE_CANDIDATE", "RESEARCH_DEPENDENCY_CANDIDATE", "BLOCKED" };
         private static readonly Color[] Colors = { new Color(.22f,.66f,.43f), new Color(.83f,.62f,.19f), new Color(.35f,.57f,.84f), new Color(.58f,.49f,.79f), new Color(.80f,.30f,.30f) };
@@ -214,6 +214,7 @@ namespace ShaderReforge.Editor
                         {
                             row.stages += new[] { v.vertexSha256, v.fragmentSha256, v.geometrySha256, v.hullSha256, v.domainSha256 }.Count(Has);
                             if (v.inferredPair) row.inferred++;
+                            if (v.reusedVertexWithout == "VERTEXLIGHT_ON") row.reusedVertex++;
                         }
                 }
                 catch (Exception ex) { row.detailError = ex.Message; }
@@ -493,6 +494,7 @@ namespace ShaderReforge.Editor
                 if (r.diagnostic != null) EditorGUILayout.LabelField($"{r.diagnostic.phase} | {r.diagnostic.stage} {r.diagnostic.profile} | SubShader {r.diagnostic.subshader}, Pass {r.diagnostic.passIndex}\n{string.Join(", ", r.diagnostic.keywords ?? Array.Empty<string>())}", wrap);
                 foreach (var d in r.dependencies ?? Array.Empty<Dependency>()) EditorGUILayout.LabelField(d.kind + ": " + d.original + " → " + (d.resolved ?? "?"), wrap);
                 if (r.planLoaded) EditorGUILayout.LabelField(T("Planned stages: ", "Стадий к проверке: ") + r.stages + T(" | Inferred pairs: ", " | Выведенные пары: ") + r.inferred, smallWrap);
+                if (r.reusedVertex > 0) EditorGUILayout.LabelField(T("Reused vertex programs without VERTEXLIGHT_ON", "Пары с вершинной программой без VERTEXLIGHT_ON") + " — " + r.reusedVertex, smallWrap);
                 if (Has(r.detailError)) EditorGUILayout.HelpBox(r.detailError, MessageType.Warning);
                 string recovery = Child(reports[current].export, r.folder, "Recovery.json");
                 using (new EditorGUI.DisabledScope(!File.Exists(recovery))) if (GUILayout.Button(T("Open shader files", "Открыть файлы шейдера"))) EditorUtility.RevealInFinder(recovery);

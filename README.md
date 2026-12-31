@@ -2,7 +2,7 @@
 
 Unity Editor tool for recovering HLSL and ShaderLab from compiled DXBC shaders.
 
-**Version:** 0.7.0-preview-public.21<br>
+**Version:** 0.7.0-preview-public.24<br>
 **Requirements:** Unity 2022.3, Python 3.10+, Git (for Git installation).
 
 [Русский](README_RU.md) · [Changelog](CHANGELOG.md) · [Technical reference](docs/REFERENCE.md)
@@ -34,6 +34,8 @@ Alternatively, build the UnityPackage: `python tools/build_release.py . dist`, t
 4. **Tools → ShaderReforge Results** checks imports automatically. Click **Check variants** for the report or expand one shader to check it separately. Use **Errors** to filter failures.
 
 Project exports appear in `Assets/RecoveredShaders/`. The modern reconstruction option is qualified for Unity 2022.3.22f1, Windows D3D11, Built-in RP.
+
+Bulk recovery skips [Unity 2022.3.22f1 built-in shaders](Assets/ShaderReforge/Core/selection.py) by exact name. Use **Choose shaders** to recover a custom shader with a matching name.
 
 **Limitations:** DXBC only for decompilation. Missing variants and unsupported formats are reported; recovered candidates are not guaranteed to match the original rendering. Experimental .compute files under compute/ cover selected float and uint operations, 32-bit structured buffers, RWTexture2D<float4> stores and group shared memory. Look under gpu/ for GLSL, SPIR-V and packed Vulkan payloads.
 

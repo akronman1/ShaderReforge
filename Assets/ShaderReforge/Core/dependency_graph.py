@@ -1,7 +1,7 @@
 """Resolve ShaderLab references without silently replacing missing custom shaders."""
 from collections import defaultdict, Counter
 import hashlib
-from selection import KNOWN_BUILTINS
+from selection import RUNTIME_BUILTINS, PARTICLE_ALIASES
 
 LEGACY_ALIASES = {'Diffuse':'Legacy Shaders/Diffuse', 'VertexLit':'Legacy Shaders/VertexLit',
                   'Transparent/Diffuse':'Legacy Shaders/Transparent/Diffuse',
@@ -99,7 +99,8 @@ class DependencyGraph:
             target = LEGACY_ALIASES.get(target,target)
             if modern and kind=='Fallback':target=VERTEX_ALIASES.get(target,target)
             builtin=engine and kind in ('Fallback','Dependency') and target in ENGINE_TARGETS
-            if not builtin and target not in KNOWN_BUILTINS: raise DependencyError('unresolved '+kind+' shader '+original)
+            # Editor-only resources are excluded from recovery but cannot satisfy player references.
+            if not builtin and (target in ENGINE_TARGETS or target not in RUNTIME_BUILTINS | PARTICLE_ALIASES): raise DependencyError('unresolved '+kind+' shader '+original)
             if pass_name and pass_name.upper() not in BUILTIN_PASSES.get(target,set()):
                 raise DependencyError('unqualified builtin UsePass '+reference)
             resolved = target
