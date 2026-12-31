@@ -142,7 +142,7 @@ namespace ShaderReforge.Editor
             windowVisible = true;
             if (Event.current.type == EventType.Layout) Poll();
             EditorGUILayout.LabelField("ShaderReforge", EditorStyles.boldLabel);
-            EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.14", EditorStyles.miniLabel);
+            EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.19", EditorStyles.miniLabel);
             using (new EditorGUI.DisabledScope(process != null))
             {
                 using (new EditorGUILayout.HorizontalScope())
@@ -310,7 +310,7 @@ namespace ShaderReforge.Editor
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     if (GUILayout.Button("Check page", GUILayout.Width(100)))
-                        foreach (var shader in page.objects.Where(x => x.classId == 48))
+                        foreach (var shader in page.objects.Where(x => x.classId == 48 || x.classId == 72))
                             input.selected[node.name + "\0" + shader.id] = new Selection { file = node.name, id = shader.id };
                     using (new EditorGUI.DisabledScope(node.page == 0))
                         if (GUILayout.Button("Previous", GUILayout.Width(70))) ReadObjects(input, node, node.page - 1);
@@ -322,7 +322,7 @@ namespace ShaderReforge.Editor
                 {
                     using (new EditorGUILayout.HorizontalScope())
                     {
-                        if (item.classId == 48)
+                        if (item.classId == 48 || item.classId == 72)
                         {
                             string key = node.name + "\0" + item.id;
                             bool selected = input.selected.ContainsKey(key);
@@ -333,7 +333,7 @@ namespace ShaderReforge.Editor
                             }
                         }
                         EditorGUILayout.LabelField($"{item.kind}   {item.details?.name ?? item.name}   #{item.id}");
-                        if ((item.classId == 21 || item.classId == 48) && GUILayout.Button(item.details == null ? "Details" : "Hide", GUILayout.Width(65)))
+                        if ((item.classId == 21 || item.classId == 48 || item.classId == 72) && GUILayout.Button(item.details == null ? "Details" : "Hide", GUILayout.Width(65)))
                         {
                             if (item.details == null) ReadDetails(input, node, item);
                             else item.details = null;
@@ -344,7 +344,7 @@ namespace ShaderReforge.Editor
                     {
                         foreach (var program in item.details.programs ?? Array.Empty<ProgramInfo>())
                             EditorGUILayout.LabelField($"Slot {program.slot}   {program.format} × {program.count}   " +
-                                (program.format == "DXBC" ? "DXBC backend, bindings required" : "Detection only"), EditorStyles.miniLabel);
+                                (program.format == "DXBC" ? "DXBC backend, bindings required" : "GPU payload analysis"), EditorStyles.miniLabel);
                         foreach (var reference in item.details.references ?? Array.Empty<string>())
                             EditorGUILayout.LabelField(reference, EditorStyles.miniLabel);
                         foreach (var error in item.details.errors ?? Array.Empty<string>())

@@ -1,0 +1,27 @@
+#pragma kernel Fill
+#pragma kernel ClearBuffer
+RWStructuredBuffer<uint> Result;
+[numthreads(8, 1, 1)]
+void Fill(uint3 id : SV_DispatchThreadID) { Result[id.x] = id.x * 2u + 7u; }
+[numthreads(4, 2, 1)]
+void ClearBuffer(uint3 id : SV_DispatchThreadID) { Result[id.x + id.y * 4] = 0u; }
+#pragma kernel Scale
+#pragma kernel WriteImage
+#pragma kernel Reverse
+#pragma kernel Blend
+StructuredBuffer<float> Samples;
+RWStructuredBuffer<float> Values;
+RWTexture2D<float4> Image;
+groupshared float tile[8];
+[numthreads(8,1,1)]
+void Scale(uint3 id : SV_DispatchThreadID) { Values[id.x] = Samples[id.x] * 1.5f - 0.25f; }
+[numthreads(4,2,1)]
+void WriteImage(uint3 id : SV_DispatchThreadID) { Image[id.xy] = float4(float(id.x)*0.25f,float(id.y),0.5f,1.0f); }
+[numthreads(8,1,1)]
+void Reverse(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+    tile[lane] = Samples[id.x];
+    GroupMemoryBarrierWithGroupSync();
+    Values[id.x] = tile[7 - lane];
+}
+[numthreads(8,1,1)]
+void Blend(uint3 id : SV_DispatchThreadID) { Values[id.x] = Samples[id.x] * Samples[id.x] + 2.0f; }

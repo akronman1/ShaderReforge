@@ -9,6 +9,28 @@ LEGACY_ALIASES = {'Diffuse':'Legacy Shaders/Diffuse', 'VertexLit':'Legacy Shader
 # Only known named passes of the stock shader; arbitrary UsePass is not guessed.
 BUILTIN_PASSES = {'Standard': {'DEFERRED'}}
 
+# Checked with Shader.Find in the 2022.3.22f1 Win64 Built-in editor.
+# These references are allowed only as explicitly reported research edges.
+ENGINE_TARGETS = frozenset({
+    'Hidden/TerrainEngine/Splatmap/'+n for n in
+    ('Diffuse-AddPass','Diffuse-Base','Standard-Base','Standard-AddPass','Diffuse-BaseGen','Standard-BaseGen')
+} | {
+    'Nature/Terrain/Diffuse','Nature/Terrain/Standard',
+    'Hidden/TerrainEngine/Details/Vertexlit','Hidden/TerrainEngine/Details/WavingDoublePass',
+    'Hidden/TerrainEngine/Details/BillboardWavingDoublePass','Hidden/TerrainEngine/BillboardTree',
+    'Hidden/Nature/Tree Creator Bark Rendertex','Hidden/Nature/Tree Creator Leaves Rendertex'
+})
+VERTEX_ALIASES = {'Transparent/VertexLit':'Legacy Shaders/Transparent/VertexLit',
+                  'Transparent/Cutout/VertexLit':'Legacy Shaders/Transparent/Cutout/VertexLit'}
+
+
+def local_targets(owner, pointers, candidates):
+    file=owner.get('serialized_file')
+    ids={str(p['m_PathID']) for p in pointers if isinstance(p,dict) and p.get('m_FileID')==0
+         and type(p.get('m_PathID')) is int and p['m_PathID']}
+    return [s for s in candidates if file and s.get('serialized_file')==file and str(s.get('path_id')) in ids]
+
+
 class DependencyError(ValueError): pass
 
 
@@ -43,7 +65,7 @@ class DependencyGraph:
         self.active = set()
         self.edges = defaultdict(list)
 
-    def resolve(self, owner, reference, kind, build, *, research_pass=None):
+    def resolve(self, owner, reference, kind, build, *, research_pass=None, local=None, modern=False, engine=False):
         if kind == 'UsePass':
             target, sep, pass_name = reference.rpartition('/')
             if not sep or not target or not pass_name: raise DependencyError('invalid UsePass reference '+reference)
@@ -51,6 +73,9 @@ class DependencyGraph:
             target, pass_name = reference, None
         original = target
         selected = self.by_name.get(target, [])
+        if len(selected)>1 and local is not None:
+            selected=local(selected)
+            if len(selected)!=1:raise DependencyError('ambiguous '+kind+' shader '+target)
         if len(selected) > 1: raise DependencyError('ambiguous '+kind+' shader '+target)
         if selected:
             shader = selected[0]; key = shader['folder']
@@ -65,16 +90,20 @@ class DependencyGraph:
                 if existing is not None and pass_name.upper() not in existing:
                     raise DependencyError('published shader no longer declares UsePass target '+reference)
             if build(shader):source = 'recovered'
+            elif engine and kind in ('Fallback','Dependency') and target in ENGINE_TARGETS:
+                source='research_engine_reference'
             elif kind=='UsePass' and research_pass is not None and research_pass(shader,pass_name):source='research_exact_pass_of_inferred_target'
             else:raise DependencyError(kind+' target blocked: '+target)
-            resolved = self.recovered_names[key]
+            resolved = target if source=='research_engine_reference' else self.recovered_names[key]
         else:
             target = LEGACY_ALIASES.get(target,target)
-            if target not in KNOWN_BUILTINS: raise DependencyError('unresolved '+kind+' shader '+original)
+            if modern and kind=='Fallback':target=VERTEX_ALIASES.get(target,target)
+            builtin=engine and kind in ('Fallback','Dependency') and target in ENGINE_TARGETS
+            if not builtin and target not in KNOWN_BUILTINS: raise DependencyError('unresolved '+kind+' shader '+original)
             if pass_name and pass_name.upper() not in BUILTIN_PASSES.get(target,set()):
                 raise DependencyError('unqualified builtin UsePass '+reference)
             resolved = target
-            source = 'unity_builtin_reference'
+            source = 'research_engine_reference' if builtin else 'unity_builtin_reference'
         if pass_name: resolved += '/'+pass_name.upper()
         self.edges[owner].append({'kind':kind,'original':reference,'resolved':resolved,'source':source})
         return resolved

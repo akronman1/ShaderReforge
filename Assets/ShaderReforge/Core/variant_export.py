@@ -1,6 +1,6 @@
 """Exact desktop variant domains. No invented stages or missing combinations."""
 import itertools, re, math
-from modern_bindings import declaration_matched
+from modern_bindings import QUALIFICATION, declaration_matched
 STEREO={'UNITY_SINGLE_PASS_STEREO','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON'}
 class VariantError(ValueError): pass
 
@@ -342,17 +342,88 @@ def scoped_stage_groups(groups,domain):
         result.append((scope,choices))
     return result
 
+def separate_forward_lights(pa,domain,scopes,fixed,groups):
+    """Keep the mandatory ForwardAdd light enum independent of shadow modes."""
+    tags=pa.get('m_State',{}).get('m_Tags',{}).get('tags',[])
+    if isinstance(tags,dict):tags=tags.items()
+    pairs=((t['first'],t['second']) if isinstance(t,dict) else t for t in tags)
+    if not any(str(k).upper()=='LIGHTMODE' and str(v).upper()=='FORWARDADD' for k,v in pairs):
+        return fixed,groups
+    lights=frozenset('DIRECTIONAL DIRECTIONAL_COOKIE POINT POINT_COOKIE SPOT'.split())
+    if not lights<=set().union(*domain) or any(len(k&lights)!=1 for k in domain):
+        return fixed,groups
+    if any(scopes.get(k,'global')!='global' for k in lights):return fixed,groups
+    affected=[(scope,set().union(*choices)) for scope,choices in groups if any(c&lights for c in choices)]
+    if len(affected)<2 or any(scope!='global' for scope,_ in affected):return fixed,groups
+    # The greedy sparse grouping can make every light optional, so Unity
+    # selects no light at import. Re-factor only these mixed groups.
+    rest=set().union(*(keys for _,keys in affected))-lights
+    if not rest or not rest<={'SHADOWS_DEPTH','SHADOWS_SCREEN','SHADOWS_CUBE'}:return fixed,groups
+    if any(len(k&rest)>1 for k in domain) or not any(not k&rest for k in domain):return fixed,groups
+    remaining=[(s,g) for s,g in groups if not any(c&lights for c in g)]
+    groups=[('global',[frozenset([k]) for k in sorted(lights)]),
+            ('global',[frozenset()]+[frozenset([k]) for k in sorted(rest)])]+remaining
+    require(math.prod(len(g) for _,g in groups)<=131072,'ForwardAdd keyword expansion exceeds limit')
+    require(set(domain)<=expanded_domain(fixed,groups),'incomplete ForwardAdd keyword layout')
+    return fixed,groups
+
+
+
+def partial_stage_domain(variants):
+    # One serialized stage must cover every active keyword.
+    require(all(v.get('modern_qualification')==QUALIFICATION and 'modern_stage_mask' in v
+                and v['stage'] in ('progVertex','progFragment') for v in variants),
+            'partial pairing requires qualified VS/PS masks')
+    tables=[stage_table(variants,s) for s in ('progVertex','progFragment')]
+    active=set().union(*tables[0],*tables[1])
+    masks=[stage_keys(t)&active for t in tables]
+    require(masks[0]<masks[1] or masks[1]<masks[0],'partial pairing requires nested stage masks')
+    i=0 if masks[0]==active else 1
+    full,other=tables[i],tables[1-i]
+    shared=masks[1-i]
+    require(shared and len(full)<=4096,'invalid partial pairing domain')
+    # No smaller-stage state can disappear. Preserve the larger-stage layout
+    # for the pragmas, so orphaned keywords reach the explicit error branch.
+    require(set(other)<{k&shared for k in full},'partial pairing would drop both stages')
+    matched={}
+    missing=[]
+    for k in sorted(full,key=lambda v:tuple(sorted(v))):
+        if k&shared not in other:
+            missing.append(sorted(k))
+            continue
+        pair=(full[k],other[k&shared])
+        matched[k]=pair if i==0 else pair[::-1]
+    require(len(matched)>1 and set().union(*matched)==active,'partial pairing loses active keywords')
+    record=dict(qualification='PARTIAL_NESTED_STAGE_PROJECTION',combinedCount=len(matched),
+                sharedKeywords=sorted(shared),missingStage=('progFragment' if i==0 else 'progVertex'),
+                unmatchedKeywords=missing)
+    return matched,set(full),record
+
+
 def plan(pa, variants, allow_sparse=False, allow_native=False, *, qualified_shortcuts=False, experimental_local_flags=False, projection_records=None):
+    partial=None
     try:domain=paired_domain(variants,allow_native)
     except VariantError as ex:
         if str(ex)!='unpaired desktop variants' or projection_records is None or not allow_sparse:raise
-        domain=projected_desktop_domain(variants)
-        projection_records.append({"qualification":"INFERRED_SHARED_STAGE_PROJECTION_NOT_ORIGINAL_PAIRS","combinedCount":len(domain)})
+        try:domain=projected_desktop_domain(variants)
+        except VariantError as failure:
+            if not (allow_native and experimental_local_flags and qualified_shortcuts
+                    and str(failure)=='stage projection lacks independent shared domain'):raise
+            partial,domain,record=partial_stage_domain(variants)
+        else:
+            record=dict(qualification='INFERRED_SHARED_STAGE_PROJECTION_NOT_ORIGINAL_PAIRS',combinedCount=len(domain))
+        projection_records.append(record)
     scopes=scopes_from_pass(pa,variants,experimental_local_flags=experimental_local_flags)
     try:fixed,groups=factor_domain(domain,scopes)
     except VariantError as ex:
-        if not str(ex).startswith("sparse keyword domain"):raise
-        if projection_records is not None and allow_sparse and coupled_keywords(domain):
+        if str(ex)=='mixed local/global keyword group':
+            # Exclusive choices with different scopes cannot share a pragma.
+            # Keep both scopes, require an observed default and guard holes.
+            if not (allow_sparse and experimental_local_flags and projection_records is not None
+                    and all(v.get('modern_qualification') == QUALIFICATION for v in variants)):raise
+            fixed,groups,_=sparse_groups(domain,scopes)
+        elif not str(ex).startswith("sparse keyword domain"):raise
+        elif projection_records is not None and allow_sparse and coupled_keywords(domain):
             # Native lighting expansion can add unrelated holes for dependent local toggles.
             # Prefer the smaller proven cover, preserving #error for every absent tuple.
             fixed,groups,_=sparse_groups(domain,scopes,limit=131072,research_default=True)
@@ -370,7 +441,15 @@ def plan(pa, variants, allow_sparse=False, allow_native=False, *, qualified_shor
         elif allow_sparse:fixed,groups,_=sparse_groups(domain,scopes)
         else:raise
     require(not any(k.startswith('UNITY_PASS_') for k in set().union(*domain)-fixed),'dynamic implicit Unity pass keyword')
-    if projection_records is not None:groups=scoped_stage_groups(groups,domain)
+    if allow_sparse and qualified_shortcuts and projection_records is not None:
+        fixed,groups=separate_forward_lights(pa,domain,scopes,fixed,groups)
+    if partial is not None:
+        require(domain<=expanded_domain(fixed,groups),'unmatched stage states lost from pragma layout')
+        if not any(scope.startswith('native:') for scope,_ in groups):
+            default=frozenset(fixed).union(*(choices[0] for _,choices in groups))
+            require(default in partial,'unmatched partial stage default')
+        domain=partial
+    elif projection_records is not None:groups=scoped_stage_groups(groups,domain)
     return domain, fixed, groups
 
 def directives(fixed,groups):

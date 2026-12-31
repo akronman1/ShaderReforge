@@ -9,7 +9,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-RELEASE='0.7.0-preview-public.14'
+RELEASE='0.7.0-preview-public.19'
 NAME='ShaderReforge_'+RELEASE
 PREFIX='Assets/ShaderReforge'
 GUID=re.compile(rb'(?m)^guid: ([0-9a-f]{32})\r?$')
@@ -94,7 +94,7 @@ def main():
     documents=[*root.glob('*.md'),*root.glob('docs/**/*.md'),*root.glob('docs/**/*.json')]
     extra=[*documents,root/'LICENSE',root/'.gitignore',root/'PACKAGE_MANIFEST.json',
            *root.glob('tests/*.py'),*root.glob('tools/*.py'),*root.glob('tools/*.cs'),*root.glob('tools/*.txt'),
-           root/'tools/Properties.shader',root/'tools/Scopes.shader']
+           root/'tools/Probe.compute',root/'tools/Test.shader',root/'tools/Properties.shader',root/'tools/Scopes.shader']
     if any(Path(p).suffix not in TEXT_FILES for p in assets):
         raise ValueError('Unexpected asset in product directory')
     contents={**assets,**{path.relative_to(root).as_posix():canonical(path) for path in extra}}

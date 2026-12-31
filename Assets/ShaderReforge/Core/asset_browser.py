@@ -6,7 +6,7 @@ import stat
 import sys
 from pathlib import Path
 
-from gpu_programs import shader_program_formats
+from gpu_programs import classify, shader_program_formats
 from unity_reader import SerializedFile, fallback_files, input_files, sniff, unitypy_serialized, unitypy_value
 
 CLASSES={1:'GameObject', 21:'Material', 28:'Texture2D', 43:'Mesh', 48:'Shader',
@@ -83,11 +83,28 @@ def object_page(rows, page, query):
     entries=[]
     total=0
     for row in rows:
-        if shaders_only and row["classId"]!=48:continue
+        if shaders_only and row["classId"] not in (48,72):continue
         if query and query not in f'{row["kind"]} {row["name"]} {row["id"]}'.casefold():continue
         if start<=total<start+PAGE:entries.append(row)
         total+=1
     return dict(objects=entries,total=total,pageSize=PAGE)
+
+
+def compute_details(obj):
+    counts={}
+    kernels=[]
+    for group in obj.get('variants',[]):
+        slot=group.get('targetRenderer',-1)
+        for k in group.get('kernels',[]):
+            variants=k.get('uniqueVariants',[])
+            sizes=set()
+            for v in variants:
+                fmt,_,_=classify(bytes(v.get('code') or b''))
+                counts[slot,fmt]=counts.get((slot,fmt),0)+1
+                sizes.add('x'.join(map(str,v.get('threadGroupSize',[]))))
+            kernels.append(f"Renderer {slot} / {k.get('name','?')}   {len(variants)} × [{', '.join(sorted(sizes))}]")
+    return dict(name=obj.get('m_Name',''),references=kernels,
+                programs=[dict(slot=s,format=f,count=n) for (s,f),n in counts.items()])
 
 
 def shader_details(shader,unity):
@@ -154,9 +171,9 @@ def native(path, operation, node, pid, page, query):
                         typeTree='Embedded' if index.has_tree else 'Stripped')
         if pid not in index.objects:raise ValueError('Object no longer exists')
         cl=index.objects[pid][2]
-        if cl not in (21,48):raise ValueError('Details are available for shaders and materials')
+        if cl not in (21,48,72):raise ValueError('Details are available for shaders and materials')
         obj=index.read(pid)
-        return (shader_details(obj,index.unity) if cl==48 else
+        return (compute_details(obj) if cl==72 else shader_details(obj,index.unity) if cl==48 else
                 dict(name=obj.get('m_Name',''),references=references(obj)))
 
 
@@ -178,9 +195,9 @@ def fallback(path, operation, node, pid, page, query):
         return dict(object_page(rows,page,query),unity=unity,target=str(asset.target_platform),reader='UnityPy',
                     version=asset.header.version,typeTree='Embedded' if asset._enable_type_tree else 'Stripped')
     obj=asset.objects.get(pid)
-    if obj is not None and int(obj.type.value) in (21,48):
+    if obj is not None and int(obj.type.value) in (21,48,72):
         data=unitypy_value(obj)
-        return (shader_details(data,unity) if int(obj.type.value)==48 else
+        return (compute_details(data) if int(obj.type.value)==72 else shader_details(data,unity) if int(obj.type.value)==48 else
                 dict(name=data.get('m_Name',''),references=references(data)))
     raise ValueError('Shader or material no longer exists')
 

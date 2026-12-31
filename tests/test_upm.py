@@ -30,7 +30,7 @@ class UpmPackageTests(unittest.TestCase):
             before = {p.relative_to(path) for p in path.rglob("*")}
             result = subprocess.run([sys.executable, "-B", "-u", "-X", "utf8", str(core / "shaderreforge.py"), "--version"],
                                     cwd=core, capture_output=True, text=True, check=True)
-            self.assertIn("0.7.0-preview-public.9", result.stdout)
+            self.assertIn(json.loads((PACKAGE / "package.json").read_text())["version"], result.stdout)
             self.assertEqual(before, {p.relative_to(path) for p in path.rglob("*")})
             editor = (path / "Editor" / "ShaderDecompilerWindow.cs").read_text()
             self.assertIn("PackageInfo.FindForAssetPath(editor)", editor)

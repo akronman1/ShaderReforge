@@ -90,6 +90,7 @@ def prop(p,*,modern=False):
     elif t==3:typ=f'Range({num(v[1])}, {num(v[2])})';default=num(v[0])
     elif t==4:
         tex=p.get('m_DefTexture',{});typ={2:'2D',3:'3D',4:'Cube',5:'2DArray',6:'CubeArray'}.get(tex.get('m_TexDim'))
+        if modern and tex.get('m_TexDim')==1:typ='any'
         if not typ:return '// unsupported texture dimension '+quote(n)
         default=quote(tex.get('m_DefaultName',''))+' {}'
     else:return '// unsupported property type '+str(t)+' '+quote(n)

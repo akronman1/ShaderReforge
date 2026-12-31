@@ -5,7 +5,7 @@ from pathlib import Path
 from reconstruct import quote, prop, tags, state, repair_variant_keywords, skeleton
 from variant_export import plan, directives, condition, inspect_domain, fog_snapshot, expanded_domain
 from switch_lowering import lower_terminal_switches
-from dependency_graph import DependencyGraph, LEGACY_ALIASES, recovered_names
+from dependency_graph import DependencyGraph, LEGACY_ALIASES, recovered_names, local_targets
 from functools import lru_cache
 from modern_bindings import QUALIFICATION, PROBE_QUALIFICATION, declaration_matched
 from dxbc import analyze, full_precision_signature
@@ -464,7 +464,12 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
             need(0<=j<8,'uniform PerDraw0 static index out of bounds');return f'asuint(transpose(unity_Builtins0Array[{j//4}u].unity_ObjectToWorldArray)[{j%4}])'
         if i in bound_instancing:
             need(j<16,'Unity PerDraw0 static index out of bounds');return instancing_register(j)
-        need(i in names and j in names[i],'unbound constant register b%d[%d]'%(i,j));slot=names[i][j];return 'uint4('+', '.join('asuint('+x+')' if x is not None else '0u' for x in slot)+')'
+        need(i in names and j in names[i],'unbound constant register b%d[%d]'%(i,j));slot=names[i][j]
+        # Fold only a complete xyzw read of a single float4 matrix row.
+        if len(slot)==4 and slot[0] and re.fullmatch(r'transpose\([A-Za-z_]\w*\)\[[0-3]\]\.x',slot[0]):
+            vector=slot[0][:-2]
+            if list(slot)==[vector+'.'+c for c in 'xyzw']:return 'asuint('+vector+')'
+        return 'uint4('+', '.join('asuint('+x+')' if x is not None else '0u' for x in slot)+')'
     # Preserve the register address for dynamic reads. The helper dispatches
     # across all named registers of that buffer, not just the first array.
     # Padding/unmapped registers are not material properties; zero-fill follows
@@ -525,6 +530,8 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
     src=re.sub(r'\bfacs_b(\d+)\[(\d+)\]',reg,src)
     src=re.sub(r'\bfacs_b(\d+)\[\((\d+)u \+ (\([^\[\]\n]+?\)\.x)\)\]',dynamic,src)
     need(not re.search(r'\bfacs_b\d+\b',src),'dynamic/unresolved constant indexing')
+    # A full float matrix row needs no round trip through uint bits.
+    src=re.sub(r'\basfloat\(asuint\((transpose\([A-Za-z_]\w*\)\[[0-3]\])\)\.xyzw\)',r'\1',src)
     tex={};sam={}
     for t in bindings.get('m_TextureParams',[]):
         i=t['m_Index'];n=identifier(t['resolved_name']);s=t['m_SamplerIndex'];need(i not in tex,'duplicate texture index');tex[i]=n
@@ -757,6 +764,19 @@ def emit_variant_blocks(blocks,dynamic,fog_aliases,sections=None):
     return result if sum(len(x)+1 for x in result)<sum(len(x)+1 for x in legacy) else legacy
 
 
+def validate_dependencies(dependencies):
+    need(isinstance(dependencies,list),'invalid ShaderLab dependencies')
+    seen=set()
+    for dep in dependencies:
+        need(isinstance(dep,dict),'invalid ShaderLab dependency')
+        slot=dep.get('from')
+        target=dep.get('to')
+        need(isinstance(slot,str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',slot)
+             and slot.casefold() not in seen,'invalid or duplicate ShaderLab dependency slot')
+        need(isinstance(target,str) and target.strip() and not any(ord(c)<32 for c in target),'invalid dependency target')
+        seen.add(slot.casefold())
+
+
 def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_sparse=False,sparse_records=None,diagnostic=None,allow_native=False,native_records=None,allow_unresolved_sampler=False,sampler_calibration=None,*, scoped_selection=None,export_name=None,qualified_shortcuts=False,modern_variants=None,probe_source=False):
     need(sampler_calibration is None or (allow_native and native_records is not None),"sampler calibration requires research qualification record")
     need(not allow_unresolved_sampler or (allow_native and allow_sparse and native_records is not None),"unresolved sampler is non-installable audit only")
@@ -782,7 +802,11 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
         vv=repair_variant_keywords(parsed,json.loads((folder/'variants.json').read_text(encoding='utf-8')))
     matrix_layouts={(cb['resolved_name'],cb['m_Size']) for v in vv for cb in v['bindings'].get('m_ConstantBuffers',[]) if declaration_matched(v) and any(p.get('m_ArraySize',0)>0 for p in cb.get('m_MatrixParams',[]))} if is_modern else set()
     custom_layouts=paired_custom_layouts(vv) if is_modern else {}
-    need(not parsed.get('m_Dependencies'),'shader dependencies')
+    dependencies=parsed.get('m_Dependencies',[])
+    if dependencies:
+        context(phase='dependencies')
+        need(is_modern and resolve is not None and scoped_selection is None and not source_probe,'shader dependencies')
+        validate_dependencies(dependencies)
     if scoped_selection is not None:
         # An independently matched original program tuple, exported as an
         # isolated pass. Never insert an alias into the ordinary shader domain.
@@ -848,6 +872,8 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
             if missing and sparse_records is not None:
                 missing_keys=[sorted(k) for k in sorted(missing,key=lambda x:tuple(sorted(x)))]
                 record={"subshader":si,"passIndex":pi,"observedCount":len(domain),"declaredCount":len(domain)+len(missing),"missingKeywords":missing_keys}
+                if projection and 'missingStage' in projection[0]:
+                    record.update(missingStage=projection[0]['missingStage'],unmatchedKeywords=projection[0]['unmatchedKeywords'])
                 if allow_native and len(missing_keys)>4096:
                     record.update(missingCount=len(missing_keys),missingSha256=hashlib.sha256(json.dumps(missing_keys,separators=(',',':')).encode()).hexdigest(),missingKeywords=missing_keys[:128],missingKeywordsTruncated=True)
                 sparse_records.append(record)
@@ -976,7 +1002,8 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
             if validation_plan is not None:
                 validation_plan.append({'subshader':si,'passIndex':pi,'passCount':len(sub['m_Passes']),
                     'name':pa['m_State'].get('m_Name',''),
-                    **({'pairing':'INFERRED_SHARED_STAGE_PROJECTION','originalFullPairsVerified':False} if projection else {}),
+                    **({'pairing':'PARTIAL_NESTED_STAGE_PROJECTION' if 'missingStage' in projection[0] else 'INFERRED_SHARED_STAGE_PROJECTION',
+                        'originalFullPairsVerified':False} if projection else {}),
                     'variants':[{'observed':sorted(k),'keywords':sorted(k&dynamic),'marker':markers[k],
                                  **({'inferredPair':True} if projection else {}),
                                  **({'stageKeywords':[sorted(v['keywords_from_pass']) for v in stages]} if is_modern else {}),
@@ -1023,7 +1050,11 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
             lines+=emit_variant_blocks(blocks,dynamic,fog_aliases,sections)
             lines+=['   ENDHLSL','  }'];passed+=1
         lines+=[' }']
-    need(passed,'no executable passes');lines+=[' Fallback '+(quote(fallback) if fallback else 'Off'),'}'];return name,'\n'.join(lines)+'\n'
+    need(passed,'no executable passes')
+    for dep in dependencies:
+        context(phase='dependencies',slot=dep['from'])
+        lines.append(' Dependency '+quote(dep['from'])+' = '+quote(resolve(dep['to'],'Dependency')))
+    lines+=[' Fallback '+(quote(fallback) if fallback else 'Off'),'}'];return name,'\n'.join(lines)+'\n'
 
 def diagnostic_program(root, report, sha):
     """Small verified evidence for unresolved declarations/signatures. Never
@@ -1148,7 +1179,7 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
             if existing(s):
                 names[s['folder']]=existing(s)[0]['shader']
         graph=DependencyGraph(namespace,r.get('shader_catalog',r['shaders']),read_parsed,names=names,available_passes=published_passes.get)
-        def research_pass(shader,pass_name,*,observed=False):
+        def research_pass(shader,pass_name,*,observed=False,partial=False):
             # Stage-only exception for an exact, complete named pass of an
             # otherwise inferred modern candidate. Never permits Fallback.
             key=shader['folder'];row=results.get(key,{})
@@ -1166,7 +1197,12 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
             if any(v.get('inferredPair') for v in matches[0]['variants']):return False
             if vp.get('observedOnly') and not (f/'SparseCoverage.json').is_file():return False
             selected=matches[0];coverage=f/'SparseCoverage.json'
-            if coverage.exists() and any((p['subshader'],p['passIndex'])==(selected['subshader'],selected['passIndex']) for p in json.loads(coverage.read_text(encoding='utf-8'))['passes']):return False
+            gaps=[p for p in json.loads(coverage.read_text(encoding='utf-8'))['passes']
+                  if (p['subshader'],p['passIndex'])==(selected['subshader'],selected['passIndex'])] if coverage.exists() else []
+            if partial:
+                if not observed or len(gaps)!=1 or gaps[0]['observedCount']!=len(selected['variants']):return False
+                if '#error FACS unexpected keyword combination' not in source.read_text(encoding='utf-8'):return False
+            elif gaps:return False
             name,passes=shader_declarations(source,passes=True)
             return name==quote(row['shader'])[1:-1] and pass_name.upper() in passes
         def build(s):
@@ -1191,12 +1227,27 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
                         item['experimentalModern']=True
                 partial_fallbacks=[]
                 exact_passes=[]
+                partial_passes=[]
+                partial_dependencies=[]
+                qualified=key in modern_rows and not compatibility and not probe_source and s['unity_version']=='2022.3.22f1'
+                def local(candidates):
+                    return local_targets(s,md.get('m_Dependencies',[]),candidates)
                 def resolve_reference(ref,kind):
                     def accept(target):
                         if build(target):
                             return True
                         if kind=='UsePass' and research_pass(target,ref.rsplit('/',1)[1],observed=True):
                             exact_passes.append(ref)
+                            return True
+                        if qualified and allow_sparse and kind=='Dependency' and local([target]):
+                            # Follow a partial dependency only inside this verified export.
+                            # A stale previously published file cannot qualify here.
+                            row=results[target['folder']]
+                            if not existing(target) and row['status'] in ('OBSERVED_ONLY_CANDIDATE','INFERRED_STAGE_CANDIDATE'):
+                                partial_dependencies.append(ref)
+                                return True
+                        if qualified and allow_sparse and kind=='UsePass' and research_pass(target,ref.rsplit('/',1)[1],observed=True,partial=True):
+                            partial_passes.append(ref)
                             return True
                         if kind!='Fallback' or compatibility or not allow_sparse:
                             return False
@@ -1205,7 +1256,16 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
                             return False
                         partial_fallbacks.append(ref)
                         return True
-                    name=graph.resolve(key,ref,kind,accept,research_pass=research_pass if experimental_modern and allow_sparse else None)
+                    name=graph.resolve(key,ref,kind,accept,research_pass=research_pass if experimental_modern and allow_sparse else None,
+                                       local=local if qualified else None,modern=qualified,engine=qualified and allow_sparse)
+                    if kind=='Dependency':
+                        edge=graph.edges[key][-1]
+                        slot=failure_context.get('slot')
+                        if slot:edge['slot']=slot
+                        if ref in partial_dependencies:
+                            edge['source']='research_partial_dependency'
+                    if kind=='UsePass' and ref in partial_passes:
+                        graph.edges[key][-1]['source']='research_partial_usepass'
                     if kind=='UsePass' and ref in exact_passes:
                         graph.edges[key][-1]['source']='verified_complete_pass_of_observed_target'
                     if kind=='Fallback' and ref in partial_fallbacks:
@@ -1214,22 +1274,25 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
                 n,src=assemble(root,s,r,namespace,resolve_reference,plan_rows,allow_sparse,sparse,failure_context,True,native,sampler_calibration=calibration,export_name=names[key],qualified_shortcuts=not compatibility,modern_variants=modern_rows.get(key),probe_source=probe_source)
                 (f/'Recovered.shader').write_text(src,encoding='utf-8',newline='\n')
                 inferred=any('INFERRED_STAGE_PAIRING' in rec.get('model',[]) for rec in native)
-                dependency_research=any(e['source']=='research_exact_pass_of_inferred_target' for e in graph.edges[key])
+                dependency_research=any(e['source'].startswith('research_') for e in graph.edges[key])
                 research_plan={'experimentalModern':True,'runtimeQualification':'NOT_RUN','reconstructionModels':native} if key in modern_rows else {}
                 if any(v.get('modern_qualification')==PROBE_QUALIFICATION for v in modern_rows.get(key,[])):
                     item['sourceVersionProbe']=True
                     research_plan.update(sourceVersionProbe=True,sourceUnityVersion=s['unity_version'],sourceSemantics='UNVALIDATED')
                 if inferred:research_plan['inferredStagePairing']=True
-                if dependency_research:research_plan['researchDependencies']=[e for e in graph.edges[key] if e['source']=='research_exact_pass_of_inferred_target']
+                if dependency_research:research_plan['researchDependencies']=[e for e in graph.edges[key] if e['source'].startswith('research_')]
                 if partial_fallbacks:
                     research_plan.update(observedOnly=True,partialFallbacks=partial_fallbacks)
                 (f/'ValidationPlan.json').write_text(json.dumps({'version':1,'shader':n,'sourceSha256':hashlib.sha256(src.encode('utf-8')).hexdigest(),'passes':plan_rows,**({'observedOnly':True} if sparse else {}),**research_plan},indent=2,ensure_ascii=False),encoding='utf-8')
                 item.update(status='INFERRED_STAGE_CANDIDATE' if inferred else 'RESEARCH_DEPENDENCY_CANDIDATE' if dependency_research else 'OBSERVED_ONLY_CANDIDATE' if sparse or partial_fallbacks else 'DESKTOP_CANDIDATE',shader=n)
                 if inferred:item['inferredStagePairing']=True
-                if dependency_research:item['researchDependency']=True
+                if dependency_research:
+                    item['researchDependency']=True
+                    item['reason']='Experimental links: '+', '.join(e['original'] for e in research_plan['researchDependencies'])
                 if native:item['reconstructionModels']=native
                 if sparse:
                     item['reason']='sparse keyword domain: missing combinations intentionally fail compilation; not eligible for automatic A/B' if inferred else 'sparse keyword domain: observed variants only; missing combinations intentionally fail compilation; not eligible for automatic A/B'
+                    if dependency_research:item['reason']+=' Experimental links: '+', '.join(e['original'] for e in research_plan['researchDependencies'])
                     (f/'SparseCoverage.json').write_text(json.dumps({'scope':'Partial experimental shader; missing states are not reconstructed','passes':sparse},indent=2),encoding='utf-8')
                 if partial_fallbacks:
                     item['partialFallbacks']=partial_fallbacks
@@ -1254,7 +1317,7 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
             write_shader_metadata(root/s['folder'], f, item, r, diagnostics,modern_rows.get(s['folder']))
             (f/'Recovery.json').write_text(json.dumps(item,indent=2,ensure_ascii=False),encoding='utf-8');items.append(item)
         summary={'export_version':'0.7.0-preview','observed_sparse_enabled':allow_sparse,'analysis_version':r.get('version'),'input':r['input'],'input_sha256':r['input_sha256'],'analysis':str(root),'selected':len(items),'excluded':len(r['excluded_shaders']),'statuses':dict(collections.Counter(i['status'] for i in items)),'shaders':items}
-        if modern_rows:summary['export_version']='0.7.0-preview-public.8'
+        if modern_rows:summary['export_version']='0.7.0-preview-public.19'
         if probe_source:summary.update(sourceVersionProbe=True,sourceSemantics='UNVALIDATED',runtimeQualification='NOT_RUN',stageOnly=True)
         if reused:summary['reused']=len(reused)
         if not items and target.exists():

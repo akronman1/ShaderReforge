@@ -181,10 +181,15 @@ def keyword_data(parsed,sp):
     kw=[names[i] for i in ix];require(all(re.fullmatch('[A-Za-z_][A-Za-z0-9_]*',k) for k in kw),'invalid keyword name')
     return kw,{names[i]:int(flags[i]) for i in ix}
 
+def qualified_slots(slots, unity):
+    # Verified Win64 D3D11 + GLCore + Vulkan layout. Other layouts stay unqualified.
+    return slots==[4] or (unity=='2022.3.22f1' and slots==[4,15,18])
+
+
 def build(shader,entries,root,unity,platform,*,probe_source=False):
     """Return one evidence row per actual serialized program reference."""
     qualification=source_qualification(unity,probe_source=probe_source)
-    require(str(platform).rsplit('.',1)[-1] in ('5','19','StandaloneWindows','StandaloneWindows64') and shader['platforms']==[4],'unqualified modern source platform/slot layout')
+    require(str(platform).rsplit('.',1)[-1] in ('5','19','StandaloneWindows','StandaloneWindows64') and qualified_slots(shader['platforms'],unity),'unqualified modern source platform/slot layout')
     require(all(type(e['blob_index']) is int and e['blob_index']>=0 for e in entries),'invalid blob index')
     parsed=shader['m_ParsedForm'];by_index=unique(entries,lambda x:x['blob_index'],'blob index');cache={};param_cache={};out=[]
     def verified_bytes(entry,digest):
@@ -205,7 +210,11 @@ def build(shader,entries,root,unity,platform,*,probe_source=False):
                 active=[i for i,g in enumerate(groups) if g];require(active==[3] and all(len(g)==len(p) for g,p in zip(groups,indices)),'ambiguous modern program group')
                 group=active[0]
                 common=resolve_common(prog['m_CommonParameters'],names)
+                mixed=shader['platforms']!=[4]
+                if mixed:
+                    require(any(s['m_GpuProgramType'] in range(15,23) for s in groups[group]),'no D3D11 program in stage')
                 for vi,(sp,param) in enumerate(zip(groups[group],indices[group])):
+                    if mixed and sp['m_GpuProgramType'] in (6,25):continue
                     bi=sp['m_BlobIndex'];typ=sp['m_GpuProgramType'];v=dict(subshader=si,stage=stage,variant=vi,blob_index=bi,gpu_program_type=typ,hardware_tier=None,candidates=[],bindings={},keywords_from_pass=[],binding_status='UNRESOLVED',modern_group=group,parameter_blob_index=param,**{'pass':pi})
                     try:
                         require(all(type(i) is int and i>=0 for i in (bi,param,typ)),'invalid program or parameter index')

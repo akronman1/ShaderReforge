@@ -8,19 +8,22 @@ using UnityEngine;
 namespace ShaderReforge.Editor
 {
     // Read-only view of the existing report contract. No changes to the exporter.
-    internal sealed class RecoveryDashboard : EditorWindow
+    internal sealed partial class RecoveryDashboard : EditorWindow
     {
         [Serializable] internal sealed class Location { public string analysis, export, input; }
         [Serializable] private sealed class Locations { public Location[] items; }
         [Serializable] private sealed class Analysis { public string input, input_sha256, status; public Summary summary; }
         [Serializable] private sealed class Summary
         {
+            public int compute_shaders, compute_programs, compute_candidates;
+            public Formats gpu_formats;
             public int discovered_shaders, excluded_shaders, shaders, materials, program_entries, unique_payloads, errors;
             public Formats unique_formats, entry_formats;
             public Bindings variant_bindings;
             public IrStatus ir_status;
         }
-        [Serializable] private sealed class Formats { public int DXBC, PARAMETERS_DECODED, PARAMETERS_UNDECODED; }
+        [Serializable] private sealed class Formats { public int DXIL, SPIRV, SPIRV_SMOLV, GLSL, GLES, METAL;
+            public int DXBC, PARAMETERS_DECODED, PARAMETERS_UNDECODED; }
         [Serializable] private sealed class Bindings { public int MATCHED, UNRESOLVED, AMBIGUOUS; }
         [Serializable] private sealed class IrStatus { public int PARSED, ERROR; }
         [Serializable] private sealed class Export { public string input, input_sha256, analysis; public int selected, excluded; public ShaderRow[] shaders; }
@@ -28,19 +31,23 @@ namespace ShaderReforge.Editor
         {
             public string original, folder, status, reason, shader;
             public Dependency[] dependencies;
+            [NonSerialized] public int checkedStages, failedStages;
+            [NonSerialized] public bool planFailed;
             [NonSerialized] public int observed, declared, stages, inferred;
+            [NonSerialized] public bool missingVertex, missingFragment;
             [NonSerialized] public bool planLoaded;
-            [NonSerialized] public string detailError;
+            [NonSerialized] public string detailError, importDetails, assetPath;
+            [NonSerialized] public ImportState import;
             [NonSerialized] public Diagnostic diagnostic;
         }
         [Serializable] private sealed class Dependency { public string kind, original, resolved, source; }
         [Serializable] private sealed class Diagnostics { public string input_sha256; public Diagnostic[] blocked; }
         [Serializable] private sealed class Diagnostic { public string folder, reason, phase, stage, profile; public int subshader, passIndex; public string[] keywords; }
         [Serializable] private sealed class Coverage { public CoveragePass[] passes; }
-        [Serializable] private sealed class CoveragePass { public int observedCount, declaredCount; }
-        [Serializable] private sealed class Plan { public PlanPass[] passes; }
-        [Serializable] private sealed class PlanPass { public Variant[] variants; }
-        [Serializable] private sealed class Variant { public string vertexSha256, fragmentSha256, geometrySha256, hullSha256, domainSha256; public bool inferredPair; }
+        [Serializable] private sealed class CoveragePass { public int observedCount, declaredCount; public string missingStage; }
+        [Serializable] private sealed class Plan { public int version; public string shader, sourceSha256; public PlanPass[] passes; }
+        [Serializable] private sealed class PlanPass { public int subshader, passCount, passIndex; public string name; public Variant[] variants; }
+        [Serializable] private sealed class Variant { public string[] keywords; public string marker, vertexSha256, fragmentSha256, geometrySha256, hullSha256, domainSha256; public bool inferredPair; }
         private const string SessionKey = "ShaderReforge.RecoveryDashboard.Reports";
         private static readonly string[] Statuses = { "DESKTOP_CANDIDATE", "OBSERVED_ONLY_CANDIDATE", "INFERRED_STAGE_CANDIDATE", "RESEARCH_DEPENDENCY_CANDIDATE", "BLOCKED" };
         private static readonly Color[] Colors = { new Color(.22f,.66f,.43f), new Color(.83f,.62f,.19f), new Color(.35f,.57f,.84f), new Color(.58f,.49f,.79f), new Color(.80f,.30f,.30f) };
@@ -151,6 +158,9 @@ namespace ShaderReforge.Editor
         private void AddError(string text) { error += (error.Length == 0 ? "" : "\n") + text; }
         private void Load()
         {
+            StopChecks();
+            failuresOnly = false;
+            profileWarning = false;
             analysis = null; export = null; rows = Array.Empty<ShaderRow>(); error = ""; expanded = null; page = 0; filter = 0; search = ""; view = 0; scroll = Vector2.zero;
             if (reports.Length == 0) return;
             current = Mathf.Clamp(current, 0, reports.Length - 1);
@@ -191,7 +201,12 @@ namespace ShaderReforge.Editor
                 try
                 {
                     var coverage = Read<Coverage>(Child(loc.export, row.folder, "SparseCoverage.json"));
-                    foreach (var p in coverage?.passes ?? Array.Empty<CoveragePass>()) { row.observed += p.observedCount; row.declared += p.declaredCount; }
+                    foreach (var p in coverage?.passes ?? Array.Empty<CoveragePass>()) {
+                        row.observed += p.observedCount;
+                        row.declared += p.declaredCount;
+                        row.missingVertex |= p.missingStage == "progVertex";
+                        row.missingFragment |= p.missingStage == "progFragment";
+                    }
                     var plan = Read<Plan>(Child(loc.export, row.folder, "ValidationPlan.json"));
                     row.planLoaded = plan != null && plan.passes != null;
                     foreach (var p in plan?.passes ?? Array.Empty<PlanPass>())
@@ -203,6 +218,7 @@ namespace ShaderReforge.Editor
                 }
                 catch (Exception ex) { row.detailError = ex.Message; }
             }
+            StartChecks();
         }
         private void OpenReport()
         {
@@ -344,6 +360,19 @@ namespace ShaderReforge.Editor
             GUI.Label(titleRect, title);
             if (Has(error)) EditorGUILayout.HelpBox(error, MessageType.Warning);
             var s = analysis?.summary;
+            if (view == 0 && s != null && (s.compute_shaders > 0 || s.gpu_formats != null))
+            {
+                var g = s.gpu_formats ?? new Formats();
+                if (s.compute_shaders > 0)
+                    MetricRow("ComputeShader", N(s.compute_shaders), T("Programs", "Программы"), N(s.compute_programs), T("Candidates", "Кандидаты"), N(s.compute_candidates));
+                int extra = g.SPIRV + g.SPIRV_SMOLV + g.GLSL + g.GLES + g.METAL + g.DXIL;
+                if (extra > 0)
+                    EditorGUILayout.LabelField($"SPIR-V {g.SPIRV} · SMOL-V {g.SPIRV_SMOLV} · GLSL {g.GLSL} · GLES {g.GLES} · Metal {g.METAL} · DXIL {g.DXIL}", smallWrap);
+                if ((s.compute_shaders > 0 || extra > 0) && File.Exists(loc.analysis) &&
+                    GUILayout.Button(T("Open analysis folder", "Открыть папку анализа")))
+                    EditorUtility.RevealInFinder(loc.analysis);
+            }
+            if (export != null) DrawChecks();
             if (view == 0 && export != null) DrawExport();
             if (view == 0 && s != null)
                 diagnostics = EditorGUILayout.Foldout(diagnostics, T("Extraction details", "Подробности анализа"), true);
@@ -422,9 +451,9 @@ namespace ShaderReforge.Editor
                 string nextSearch = EditorGUILayout.TextField(search, GUILayout.MinWidth(36), GUILayout.ExpandWidth(true));
                 int nextFilter = EditorGUILayout.Popup(filter, new[] { T("All statuses", "Все статусы") }.Concat(Statuses.Select(Label)).ToArray(), GUILayout.Width(Mathf.Min(185, ContentWidth * .4f)));
                 if (EditorGUI.EndChangeCheck()) Defer(() => { search = nextSearch; filter = nextFilter; page = 0; expanded = null; });
-                if (GUILayout.Button(T("Reset", "Сброс"), GUILayout.Width(62))) Defer(() => { search = ""; filter = 0; page = 0; expanded = null; });
+                if (GUILayout.Button(T("Reset", "Сброс"), GUILayout.Width(62))) Defer(() => { search = ""; failuresOnly = false; filter = 0; page = 0; expanded = null; });
             }
-            var visible = rows.Where(r => (filter == 0 || r.status == Statuses[filter-1]) && (Contains(r.original, search) || Contains(r.reason, search) || Contains(Reason(r.reason), search))).OrderBy(r => r.original, StringComparer.OrdinalIgnoreCase).ToArray();
+            var visible = rows.Where(r => (!failuresOnly || Failed(r)) && (filter == 0 || r.status == Statuses[filter-1]) && (Contains(r.original, search) || Contains(r.reason, search) || Contains(r.importDetails, search) || Contains(Reason(r.reason), search))).OrderBy(r => r.original, StringComparer.OrdinalIgnoreCase).ToArray();
             int pages = Math.Max(1, (visible.Length + PageSize - 1) / PageSize); page = Mathf.Clamp(page, 0, pages - 1);
             using (new EditorGUILayout.HorizontalScope())
             {
@@ -446,7 +475,13 @@ namespace ShaderReforge.Editor
                     EditorGUILayout.LabelField(r.original ?? "?", wrap, GUILayout.MinWidth(40), GUILayout.ExpandWidth(true));
                     if (GUILayout.Button(Label(r.status), GUILayout.Width(Mathf.Min(185, ContentWidth * .4f)))) Defer(() => expanded = expanded == r ? null : r);
                 }
+                DrawImportRow(r);
                 if (Has(r.reason)) EditorGUILayout.LabelField(Reason(r.reason), smallWrap);
+                if (r.missingVertex || r.missingFragment)
+                {
+                    string stages = r.missingVertex && r.missingFragment ? "VS / PS" : r.missingVertex ? "VS" : "PS";
+                    EditorGUILayout.LabelField(T("Skipped combinations missing a stage: ", "Пропущены комбинации без стадии ") + stages + " · SparseCoverage.json", smallWrap);
+                }
                 if (r.declared > 0)
                 {
                     EditorGUILayout.LabelField(T("Affected pass coverage: ", "Покрытие затронутых проходов: ") + r.observed + "/" + r.declared + " (" + ((double)r.observed/r.declared).ToString("P1") + ")", smallWrap);

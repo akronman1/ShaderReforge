@@ -118,3 +118,45 @@ Unsupported versions/platforms, ambiguous groups, unsupported resource kinds, mi
 - The public.9 source probe was regression-tested against earlier exports, with 37/37 and 11/11 reconstructed ShaderLab hashes matching. The maintainer subsequently confirmed local recovery from newer-version resources. Full binary coverage, compute semantics, external resource streams and independent visual/GPU equivalence across Unity versions are not established.
 - The integrated Results UI hotfix was reviewed and the package manifest and 62 Python tests were verified; Unity GUI was not rerun in the publication environment.
 - Source evidence is retained in [public.8 validation](validation/public8.json) and [public.9 development validation](validation/public9-source-probe.json). These are historical snapshots, not fresh measurements of this release; the local source-root path was redacted.
+
+## Results checks in public.15
+
+Use Unity 2022.3.22f1 with Windows x64 selected, D3D11 and Built-in RP. The dashboard inspects candidates under the current project's Assets folder after opening a report. A successful import means the asset loads under the expected name, is supported and has no Unity shader errors. External exports and blocked rows are skipped.
+
+Check variants reads the version 1 validation plan, checks the source hash and pass layout, then preprocesses each planned stage and checks its branch marker where present. It compiles each stage with the recorded keywords. Calls run one at a time on the Editor thread. A heavy compiler call can take several seconds. Stop takes effect between calls. Counts reflect the current dashboard session. Reload resets them. Rerunning one shader keeps the other rows. The details show up to 12 import messages and the first 10 stage failures per shader.
+
+Compilation covers planned combinations only. Unobserved holes retain the explicit error branch. Inferred pairs keep their original status even after successful compilation. Rendering equivalence and player builds require separate testing.
+
+For the Editor smoke test, copy tools/DashboardSmoke.cs beside RecoveryDashboard.cs in a disposable test project with recovered exports. Optionally run python tests/mixed_fixture.py PROJECT before opening Unity to add a synthetic mixed-scope case. Run Unity with -batchmode -quit -force-d3d11 -buildTarget Win64 -projectPath PROJECT -executeMethod ShaderReforge.Editor.RecoveryDashboard.Smoke. Add -srQuick for all import checks and per-shader compilation of plans with at most eight stages.
+
+## public.16 GPU programs
+
+The main recovery command includes class 72 in full runs. Choose shaders supports individual ComputeShader objects. The analysis folder contains compute/OBJECT/metadata.json for variant maps and resource metadata, program_index.json for renderer, kernel, variant, group size, hashes and candidate paths, and gpu/ for payloads deduplicated by SHA-256. The Results overview links to the analysis folder. Compute candidates stay outside the project. Test them in a disposable project before use.
+
+D3D11 reconstruction is experimental for Windows Unity 2022.3.22f1 cs_5_0 with one structured UAV of stride 4, scalar uint operations, dispatch IDs and direct stores. Each supported kernel variant gets a separate file. Unsupported instructions or resource layouts retain their data and reason. Original C# bindings, dispatch sizes and cross-kernel dependencies are outside the reconstruction. The ordinary graphics import validator does not validate compute dispatch.
+
+The tested mixed graphics layout is [4,15,18]. Only slot 4 feeds D3D11 reconstruction. Supplemental entries live in gpu_programs in report.json. GLSL and GLES are saved as text, SPIR-V as binary and packaged SMOL-V as an intact payload including the Unity wrapper. Detection of DXIL and Metal permits extraction without translation. RAW_ENTRY may include parameter records. These formats do not imply HLSL reconstruction or runtime support on those APIs.
+
+To reproduce the test in a disposable Windows project, copy tools/Probe.compute and tools/Test.shader to Assets and tools/ComputeProbe.cs to Assets/Editor. ComputeProbe.Build changes the project's graphics API list and builds Probe/probe.bundle. Analyze the bundle and copy the generated kernel files to Assets. Run tools/CompareKernels.cs from Assets/Editor with CompareKernels.Check on D3D11. It compares the GPU results with the originals and expected values. The local regression run included 37 additional graphics shaders.
+
+## public.17 compute coverage
+
+The Windows D3D11 backend can translate a subset of straight-line cs_5_0 instructions. The extended path handles float add, multiply, divide, mad and uint-to-float conversion, selected integer operations, an optional 4-byte StructuredBuffer input, one 4-byte structured output or RWTexture2D<float4>, and one structured group shared array with SV_GroupIndex and GroupMemoryBarrierWithGroupSync. Structured buffers use uint to preserve bits. The generated kernel casts loaded values to float where required by DXBC. Keep the original stride and dispatch dimensions.
+
+General branching, atomics, multiple UAVs, texture reads, arbitrary strides and custom constant buffers remain unsupported. Inspect the reason in program_index.json when a candidate is unavailable. Kernel creation alone does not establish runtime equivalence.
+
+The test uses six kernels in Probe.compute. Scale, Reverse and Blend run over two groups of eight elements. WriteImage covers an 8 × 4 float4 render texture. Use the public.16 reproduction steps above with this release's test files. The optional -srFullCorpus switch in CompareKernels.Check also requires the 37 additional graphics exports.
+
+## public.18 partial VS/PS pairing
+
+With --modern --observed-sparse, Unity 2022.3.22f1 Win64 D3D11 passes with verified declarations and strictly nested VS/PS keyword masks can keep a subset of full tuples. The larger mask supplies complete states. Its projection onto shared keys must be a strict superset of the smaller stage table. Each retained state uses an exact shared-key match, including inactive keys. Signature checks still apply. The planner refuses to lose an active keyword, discard states on both sides, or substitute programs for missing states.
+
+Pragmas cover the original larger table. Only matched tuples generate branches. Missing states retain the explicit compilation error. ValidationPlan.json labels the applicable passes PARTIAL_NESTED_STAGE_PROJECTION. SparseCoverage.json includes missingStage and unmatchedKeywords. These states differ from other gaps introduced by pragma expansion. The dashboard identifies which stage was missing. INFERRED_STAGE_CANDIDATE remains a review status. Importing the default variant does not validate all material keyword combinations.
+
+For ForwardAdd, when the observed domain requires exactly one of all five global light types, a sparse partition that mixes them with exclusive shadow modes is split into a mandatory light enum and a separate shadow group. This avoids a default with no light. Only verified pairs receive code. Other tuples remain guarded.
+
+## public.19 ShaderLab references
+
+The Unity 2022.3.22f1 Win64 Built-in D3D11 exporter maps serialized texture dimension 1 to ShaderLab `any`. A named Dependency retains its slot and resolves the target through the shader graph. Duplicate slots and cyclic references are rejected. Duplicate shader names require a unique local PathID in the same serialized file. The two transparent VertexLit aliases resolve to Legacy Shaders only when a local target is absent.
+
+With `--modern --observed-sparse`, the exporter may retain a reference to a known Unity engine shader when its recovered target is unavailable. The exact allowlist is in `dependency_graph.py`. A partial named dependency requires a local pointer and a target generated in the same export. A partial UsePass requires a unique pass, a source hash matching the plan, matching coverage counts and explicit missing-state guards. The consuming shader has an experimental status. See `dependencies` in Recovery.json and `researchDependencies` in ValidationPlan.json. Check the target plan and SparseCoverage.json before using a partial pass. Engine references require the corresponding built-in shader at runtime. Import alone cannot establish rendering equivalence.

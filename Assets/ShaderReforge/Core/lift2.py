@@ -28,7 +28,9 @@ def operand(w, pos, depth=0):
     return dict(type=typ,indices=idx,count=count,mode=mode,sel=(t>>4)&255,modifier=mod,imm=imm),pos
 
 
-def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, research_fp64=False):
+def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, research_fp64=False, semantic_fields=True):
+    def field(i, sig):
+        return f'sr_{sem(sig).lower()}_{i}' if semantic_fields else f"f{i}"
     require(ir.get('profile') in ('vs_4_0','vs_4_1','vs_5_0','ps_4_0','ps_4_1','ps_5_0','gs_4_0','gs_4_1','gs_5_0'),'unsupported profile')
     geometry=ir['profile'].startswith('gs_')
     require(not explicit_gs_init or geometry,'explicit GS initialization requires geometry stage')
@@ -125,6 +127,8 @@ def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, 
             require(ir['profile']=='gs_5_0' and gs_instances is not None and not o['indices'] and (o['count']==1 or (o['count']==2 and o['mode']==2 and o['sel']==0)) and not o['modifier'],'unsupported GS instance ID operand')
             gs_instance_used=True;e='uint4(facs_gs_instance_id,facs_gs_instance_id,facs_gs_instance_id,facs_gs_instance_id)'
         else:e=reg(o)+'.'+swizzle(o)
+        if o['type'] in (0,1,2,3) and e.endswith('.xyzw'):
+            e=e[:-5]
         if ty!='uint':e=f'as{ty}({e})'
         mod=o['modifier'];require(not mod or ty in ('float','int'),'modifier on untyped source')
         if mod in (2,3):e='abs('+e+')'
@@ -147,14 +151,18 @@ def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, 
             name=f'facs_precise{ins["offset_dword"]}_{len(body)}';n=len(m) if projected else 4
             emit(f'precise float{n if n>1 else ""} {name} = {e};');e=name
         if ty!='uint':e='asuint('+e+')'
-        emit(f'{("facs_depth" if dst["type"]==depth_type else "facs_coverage") if special else reg(dst)}.{m} = '+(e if projected else f'({e}).{m}')+';')
+        target=('facs_depth' if dst['type']==depth_type else 'facs_coverage') if special else reg(dst)
+        if m=='xyzw':
+            emit(f'{target} = {e};')
+        else:
+            emit(f'{target}.{m} = '+(e if projected else f'({e}).{m}')+';')
     def scalar(e):return '('+e+').x'
     def cond(o,token):
         require(o['modifier']==0,'conditional source modifier');return scalar(source(o))+(' != 0u' if token&0x40000 else ' == 0u')
     def output_assignments():
         lines=[]
         for i,s in enumerate(outputs):
-            e='facs_depth.x' if is_depth(s) else 'facs_coverage.x' if is_coverage(s) else f'o{s["register"]}.{sig_mask(s)}';ty=types[s['component_type']];lines.append(f'output.f{i} = '+(e if ty=='uint' else f'as{ty}({e})')+';')
+            e='facs_depth.x' if is_depth(s) else 'facs_coverage.x' if is_coverage(s) else f'o{s["register"]}.{sig_mask(s)}';ty=types[s['component_type']];lines.append(f'output.{field(i,s)} = '+(e if ty=='uint' else f'as{ty}({e})')+';')
         return lines
     def output_lines():
         return ['return;'] if geometry else output_assignments()+['return output;']
@@ -610,7 +618,7 @@ def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, 
         if not sigs:continue
         lines+=['struct '+name+' {']
         for i,s in enumerate(sigs):
-            ty=types[s['component_type']];m=sig_mask(s);prefix=modifiers[interp.get(s['register'],0)] if name=='Input' else '';lines.append(f'    {prefix}{ty+(str(len(m)) if len(m)>1 else "")} f{i} : {sem(s)};')
+            ty=types[s['component_type']];m=sig_mask(s);prefix=modifiers[interp.get(s['register'],0)] if name=='Input' else '';lines.append(f'    {prefix}{ty+(str(len(m)) if len(m)>1 else "")} {field(i,s)} : {sem(s)};')
         lines+=['};']
     if geometry:
         typ,n=gs_primitive
@@ -639,8 +647,8 @@ def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, 
     for i,s in enumerate(inputs):
         if geometry:
             for k in range(gs_primitive[1]):
-                field=f'input[{k}].f{i}';lines.append(f'    v{s["register"]}[{k}].{sig_mask(s)} = '+(field if s['component_type']==1 else f'asuint({field})')+';')
-        else:lines.append(f'    v{s["register"]}.{sig_mask(s)} = '+(f'input.f{i}' if s['component_type']==1 else f'asuint(input.f{i})')+';')
+                value=f'input[{k}].{field(i,s)}';lines.append(f'    v{s["register"]}[{k}].{sig_mask(s)} = '+(value if s['component_type']==1 else f'asuint({value})')+';')
+        else:lines.append(f'    v{s["register"]}.{sig_mask(s)} = '+(f'input.{field(i,s)}' if s['component_type']==1 else f'asuint(input.{field(i,s)})')+';')
     for lo,n,m in sorted(used_input_ranges):
         # Inputs are immutable. Initialize each entry after unpacking signature fields.
         require(sum(1 for a,count,mask_ in input_ranges if a<lo+n and lo<a+count and mask_&m)==1,'overlapping indexed input ranges')
@@ -648,5 +656,7 @@ def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, 
         for j in range(n):lines.append(f'    facs_input_range_{lo}_{m}[{j}] = v{lo+j};')
     if depth:lines.append('    uint4 facs_depth = 0;')
     if coverage:lines.append('    uint4 facs_coverage = 0;')
+    if body:lines+=['', '    // '+ir['profile']+' instructions. uint4 registers preserve the original bits.']
     lines+=body
+    if outputs and not geometry:lines+=['', '    // Write stage outputs.']
     lines+=['    '+line for line in output_lines()]+['}'];return '\n'.join(lines)+'\n'

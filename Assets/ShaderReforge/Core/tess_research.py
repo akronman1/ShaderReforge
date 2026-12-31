@@ -89,7 +89,7 @@ def helper(ir,ins,cp,outs,kind,available_patch=()):
     if kind!='domain':
         for i,s in enumerate(helper_out):s.update(semantic='TEXCOORD',index=i,system_value=0)
     # The helper is an ordinary function, never an actual VS entry point.
-    code=lift(dict(profile='vs_5_0',signatures={'ISGN':virtual,'OSGN':helper_out},instructions=body))
+    code=lift(dict(profile='vs_5_0',signatures={'ISGN':virtual,'OSGN':helper_out},instructions=body),semantic_fields=False)
     return code,initial,bool(virtual)
 
 def domain_program(ir):

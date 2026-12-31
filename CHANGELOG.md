@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.7.0-preview-public.19
+
+- Restore Any texture dimensions and named ShaderLab dependencies for the modern profile.
+- Resolve two transparent VertexLit aliases and disambiguate duplicate shader names using local serialized object references.
+- Mark partial UsePass and dependency references, including verified engine names, as experimental when sparse mode is enabled.
+
+## 0.7.0-preview-public.18
+
+- Recover compatible vertex and fragment pairs in partial mode when one verified stage mask covers all active keywords and the opposite stage lacks some shared states.
+- Separate the mandatory ForwardAdd light enum from optional shadows when sparse groups mix them.
+- Preserve missing states as guarded holes and report the absent stage and affected keywords. Mark these candidates as inferred in Results. Strict mode is unchanged.
+
+## 0.7.0-preview-public.17
+
+- Lift straight-line cs_5_0 float arithmetic, structured loads, float4 image stores, group indices and synchronized shared memory for supported layouts.
+- Omit identity swizzles and redundant full destination masks for graphics registers.
+- Expand the D3D11 test bundle and compare recovered kernels against original dispatches and expected values.
+
+## 0.7.0-preview-public.16
+
+- Give stage fields semantic names and simplify complete float matrix row reads.
+- Browse and extract ComputeShader variants. Emit experimental D3D11 candidates for a subset of scalar uint kernels.
+- Preserve additional GPU payloads separately. Resolve D3D11 graphics programs for the tested Win64 D3D11, GLCore, Vulkan slot order.
+
+## 0.7.0-preview-public.15
+
+- Check imports in Results and optionally verify planned keyword branches and compile their stages on Unity 2022.3.22f1 Win64 D3D11 Built-in. Show failures separately from reconstruction status.
+- Recover mixed local and global exclusive keyword choices in partial mode when the default is observed. Reject missing combinations.
+
 ## 0.7.0-preview-public.14
 
 - Fit the Results dashboard to docked windows with compact metric rows, circular status markers and responsive spacing.

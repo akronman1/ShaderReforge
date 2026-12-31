@@ -4,6 +4,8 @@ import argparse, collections, hashlib, json, re, subprocess, sys, tempfile
 from pathlib import Path
 from unity_reader import NameFilteredShader, native_objects, unitypy_objects, SchemaRegistry
 from dxbc import analyze
+from modern_bindings import qualified_slots
+from gpu_extract import extract_compute, save_payload, EXT
 from gpu_programs import D3D11_COMPILER_PLATFORM, SegmentBudget, classify, program_blobs, unpack_program
 from reconstruct import skeleton, keyword_names
 from lift import Unsupported
@@ -48,6 +50,10 @@ def modern_parameter_records(shader,raw_entries):
                 if not groups or len(groups)!=len(params):continue
                 for g,p in zip(groups,params):
                     if not g or len(g)!=len(p):continue
+                    if shader.get('platforms')==[4,15,18]:
+                        pairs=[(v,i) for v,i in zip(g,p) if v.get('m_GpuProgramType') not in (6,25)]
+                        if not pairs:continue
+                        g,p=zip(*pairs)
                     if all(isinstance(v,dict) and v.get('m_BlobIndex') in code and code[v['m_BlobIndex']]==v.get('m_GpuProgramType') for v in g):
                         programs.update(v['m_BlobIndex'] for v in g)
                         refs.update(i for i in p if isinstance(i,int) and i in raw)
@@ -121,6 +127,7 @@ def run(args):
     if out.exists() and (not out.is_dir() or any(out.iterdir())):raise ValueError('choose a new or empty output directory (no overwrite)')
     out.mkdir(parents=True,exist_ok=True);programdir=out/'programs';programdir.mkdir();shdir=out/'shaders';shdir.mkdir();mats=out/'materials';mats.mkdir()
     report={'version':VERSION,'input':src.name,'input_sha256':file_sha(src),'reader':args.reader,'target':TARGET,'status':'IN_PROGRESS','shaders':[],'excluded_shaders':[],'materials':[],'errors':[],'selection':{'include_known':args.include_known,'include_postprocessing':args.include_postprocessing,'names':args.shader_name},'unique_programs':{},'decompiler_backend':str(Path(args.decompiler).name) if args.decompiler else None}
+    report.update(compute_shaders=[],gpu_programs=[])
     write_json(out/'report.json',report)
     schemas=SchemaRegistry.load(args.schema_cache) if getattr(args,'schema_cache',None) else None
     reader=(lambda path:native_objects(path,schemas=schemas)) if args.reader=='native' and schemas is not None else native_objects if args.reader=='native' else unitypy_objects
@@ -128,23 +135,43 @@ def run(args):
     explicit=bool(chosen or args.shader_name)
     if explicit:
         report['shader_catalog'],included=selection_closure(reader(src),chosen,lambda name:name in args.shader_name,shader_folder)
-    if getattr(args,'probe_modern_source',False):report['source_probe']={'build':'0.7.0-preview-public.14','policy':'2022.3 patch-family structural checks only','runtimeQualification':'NOT_RUN'}
+    if getattr(args,'probe_modern_source',False):report['source_probe']={'build':'0.7.0-preview-public.19','policy':'2022.3 patch-family structural checks only','runtimeQualification':'NOT_RUN'}
     if schemas is not None:report['schema_cache']={'sha256':file_sha(Path(args.schema_cache)),'exact_type_hash_only':True,'schema_count':len(schemas.rows)}
     located=set()
     by_hash={};shader_count=material_count=discovered_shaders=0;decomp_attempts=0
     # Explicit selections (including dependency closure) retain full reads.
-    objects=(native_objects(src,shader_filter=lambda name:selection_reason(name,args.include_known,args.include_postprocessing),schemas=schemas)
+    objects=(native_objects(src,include_compute=True,shader_filter=lambda name:selection_reason(name,args.include_known,args.include_postprocessing),schemas=schemas)
              if args.reader=='native' and not explicit and not (args.include_known and args.include_postprocessing)
-             else reader(src))
+             else native_objects(src,schemas=schemas,include_compute=True) if args.reader=='native' else unitypy_objects(src,include_compute=True))
     for filename,pid,cl,unity,platform,obj,error in objects:
         loc={'serialized_file':filename,'path_id':str(pid),'unity_version':unity,'build_target':platform}
-        if cl==48 and (filename,str(pid)) in chosen:located.add((filename,str(pid)))
+        if cl in (48,72) and (filename,str(pid)) in chosen:located.add((filename,str(pid)))
         if error:report['errors'].append(dict(loc,error=error,class_id=cl));continue
         if isinstance(obj,NameFilteredShader):
             discovered_shaders+=1
             report['excluded_shaders'].append(dict(loc,name=obj.name,reason=obj.reason,name_only=True))
             print('SKIP '+obj.reason+': '+obj.name,flush=True);continue
         ident=sha(filename.encode())[:8]+'_'+str(pid)
+        if cl==72:
+            if explicit and (filename,str(pid)) not in chosen and obj.get('m_Name') not in args.shader_name:continue
+            folder=out/'compute'/ident
+            folder.mkdir(parents=True)
+            record=dict(loc,name=obj.get('m_Name',''),folder=folder.relative_to(out).as_posix(),programs=[])
+            report['compute_shaders'].append(record)
+            try:
+                rows=extract_compute(obj,folder,out,unity=='2022.3.22f1' and is_windows_target(platform))
+                record['programs']=rows
+                if not rows or any(r['status']=='ERROR' for r in rows):
+                    report['errors'].append(dict(loc,class_id=72,error='Incomplete ComputeShader payloads'))
+                # Preserve variant mappings and bindings without duplicating code in JSON.
+                for group in obj.get('variants',[]):
+                    for kernel in group.get('kernels',[]):
+                        for v in kernel.get('uniqueVariants',[]):v.pop('code',None)
+                write_json(folder/'metadata.json',obj)
+                write_json(folder/'program_index.json',rows)
+            except (TypeError,KeyError,AttributeError,ValueError) as ex:
+                report['errors'].append(dict(loc,class_id=72,error=str(ex)))
+            continue
         if cl==21:
             material_count+=1;path=mats/(ident+'.json');write_json(path,obj)
             report['materials'].append(dict(loc,name=obj.get('m_Name',''),shader_ref=obj.get('m_Shader'),file=path.relative_to(out).as_posix()));continue
@@ -160,7 +187,22 @@ def run(args):
         try:
             platforms=obj.get('platforms',[])
             slots=(D3D11_COMPILER_PLATFORM,) if D3D11_COMPILER_PLATFORM in platforms else tuple(platforms)
-            # Keep the canonical D3D11 bindings when that slot is present.
+            # Supplemental slots never participate in D3D11 blob-index matching.
+            extra_budget=SegmentBudget()
+            for other in dict.fromkeys(p for p in platforms if p not in slots):
+                try:
+                    for p,i,seg,raw in program_blobs(obj,unity,(other,),budget=extra_budget):
+                        rec=dict(loc,shader=name,platform=p,blob_index=i,segment=seg)
+                        report['gpu_programs'].append(rec)
+                        try:
+                            header,code=unpack_program(raw)
+                            fmt,data,_=classify(code,header['gpu_program_type'])
+                            rec.update(header)
+                            rec.update(save_payload(out,data,fmt) if fmt in EXT else save_payload(out,raw,'RAW_ENTRY'))
+                        except ValueError:
+                            rec.update(save_payload(out,raw,'RAW_ENTRY'))
+                except (ValueError,TypeError,AttributeError) as ex:
+                    report['errors'].append(dict(loc,shader=name,platform=other,error=str(ex)))
             budget=SegmentBudget()
             def read_programs():
                 for slot in slots:
@@ -207,6 +249,10 @@ def run(args):
                                     try:info['validation']=compile_candidate(Path(args.fxc).resolve(),out/candidate,info['profile'],args.timeout)
                                     except Exception as ex:info['validation']={'status':'ERROR','error':str(ex)}
                         entry['file']=by_hash[digest]['file']
+                    elif data and fmt in EXT:
+                        stored=save_payload(out,data,fmt)
+                        report['gpu_programs'].append(dict(loc,shader=name,platform=p,blob_index=i,segment=seg,**stored))
+                        entry.update(file=stored['file'],payload_sha256=stored['sha256'])
                     elif data:
                         entry['unsupported_payload_sha256']=sha(data)
                         errors.append({'blob_index':i,'platform':p,'error':f'Unsupported payload format {fmt} in compiler slot {p}'})
@@ -216,7 +262,7 @@ def run(args):
         except Exception as ex:errors.append({'error':str(ex)})
         vv=variants(obj,entries)
         probe_source=getattr(args,'probe_modern_source',False)
-        if modern and (unity=='2022.3.22f1' or probe_source) and is_windows_target(platform) and obj.get('platforms')==[4]:
+        if modern and (unity=='2022.3.22f1' or probe_source) and is_windows_target(platform) and qualified_slots(obj.get('platforms'),unity):
             from modern_bindings import build as build_modern
             try:
                 vv=build_modern(obj,entries,out,unity,platform,probe_source=probe_source)
@@ -243,12 +289,16 @@ def run(args):
     for filename,pid in sorted(chosen-located):
         report['errors'].append(dict(serialized_file=filename,path_id=pid,error='Selected shader object was not found'))
     report['unique_programs']=by_hash;report['summary']={'discovered_shaders':discovered_shaders,'excluded_shaders':len(report['excluded_shaders']),'shaders':shader_count,'shaders_all_dxbc_have_candidates':sum(x['all_dxbc_have_candidates'] for x in report['shaders']),'materials':material_count,'program_entries':sum(x['programs'] for x in report['shaders']),'unique_payloads':len(by_hash),'unique_formats':dict(collections.Counter(x['format'] for x in by_hash.values())),'entry_formats':dict(sum((collections.Counter(x['formats']) for x in report['shaders']),collections.Counter())),'variant_bindings':dict(sum((collections.Counter(x['binding_status']) for x in report['shaders']),collections.Counter())),'ir_status':dict(collections.Counter(x.get('ir_status','N/A') for x in by_hash.values())),'hlsl_status':dict(collections.Counter(x['hlsl_status'] for x in by_hash.values())),'errors':len(report['errors'])}
+    kernels=[r for c in report['compute_shaders'] for r in c['programs']]
+    report['summary'].update(compute_shaders=len(report['compute_shaders']),compute_programs=len(kernels),
+        compute_candidates=sum('candidate' in r for r in kernels),
+        gpu_formats=dict(collections.Counter(r['format'] for r in report['gpu_programs']+kernels if r.get('format') in EXT)))
     report['status']='PARTIAL' if report['errors'] or any(x.get('binding_status',{}).get('UNRESOLVED',0) or x.get('binding_status',{}).get('AMBIGUOUS',0) for x in report['shaders']) or any(p.get('ir_status')=='ERROR' or p['hlsl_status']=='BACKEND_ERROR' for p in by_hash.values()) else 'EXTRACTED'
     write_json(out/'report.json',report);print(json.dumps(report['summary'],ensure_ascii=False,indent=2),flush=True);return 1 if report['status']=='PARTIAL' else 0
 
 def main(argv=None):
     p=argparse.ArgumentParser(prog='shaderreforge',description=__doc__)
-    p.add_argument('--version',action='version',version='ShaderReforge 0.7.0-preview-public.14 (source probe)' )
+    p.add_argument('--version',action='version',version='ShaderReforge 0.7.0-preview-public.19 (source probe)' )
     p.add_argument('bundle')
     p.add_argument('-o','--output',required=True)
     p.add_argument('--reader',choices=('native','unitypy'),default='native')
@@ -286,7 +336,7 @@ def main(argv=None):
                                    if isinstance(row['file'],str) and isinstance(row['id'],str))
             if not a.shader_object:raise ValueError('Selection file has no valid shader objects')
         rc=run(a)
-        if a.export_project:
+        if a.export_project and any((Path(a.output)/'shaders').iterdir()):
             from project_export import export_report
             export_report(a.output,a.export_project,a.observed_sparse,compatibility=a.legacy_export,modern=a.modern)
         return rc
