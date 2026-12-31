@@ -142,7 +142,7 @@ namespace ShaderReforge.Editor
             windowVisible = true;
             if (Event.current.type == EventType.Layout) Poll();
             EditorGUILayout.LabelField("ShaderReforge", EditorStyles.boldLabel);
-            EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.19", EditorStyles.miniLabel);
+            EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.21", EditorStyles.miniLabel);
             using (new EditorGUI.DisabledScope(process != null))
             {
                 using (new EditorGUILayout.HorizontalScope())

@@ -2,7 +2,7 @@
 
 Инструмент Unity Editor для восстановления HLSL и ShaderLab из скомпилированных DXBC-шейдеров.
 
-**Версия:** 0.7.0-preview-public.19<br>
+**Версия:** 0.7.0-preview-public.21<br>
 **Требования:** Unity 2022.3, Python 3.10+, Git (для установки через Git).
 
 [English](README.md) · [История изменений](CHANGELOG.md) · [Техническая справка](docs/REFERENCE.md)

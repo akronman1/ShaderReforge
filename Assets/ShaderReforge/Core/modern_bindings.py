@@ -62,7 +62,7 @@ def decode(raw):
         for _ in range(r.count(4096)):
             matrix,p=member();(mat if matrix else vec).append(p)
         return vec,mat
-    buffers=[];textures=[];bindings=[];samplers=[]
+    buffers=[];textures=[];bindings=[];samplers=[];resources=[]
     for _ in range(r.count(4096)):
         n=name(True);size=r.i32();require(0<=size<=65536 and size%4==0,'constant buffer extent')
         vec,mat=members();structs=[]
@@ -82,13 +82,21 @@ def decode(raw):
         elif kind==1:
             require(n and value==0 and index<14,'unsupported CB binding')
             bindings.append(dict(resolved_name=n,m_Index=index,m_ArraySize=1))
+        elif kind==2:
+            # Buffer SRV. Its element stride comes from dcl_resource_structured.
+            require(n and value==1,'unsupported buffer binding')
+            resources.append(dict(resolved_name=n,m_Index=index,m_ArraySize=1))
         elif kind==4:
             require(not n and index<16 and 0<=value<=65535,'unsupported inline sampler layout')
             samplers.append(dict(bindPoint=index,sampler=value))
         else:raise ValueError('unsupported parameter binding type '+str(kind))
     require(r.pos==len(raw),'trailing parameter bytes')
     unique(buffers,lambda x:x['resolved_name'],'constant buffer');unique(bindings,lambda x:x['m_Index'],'CB slot');unique(textures,lambda x:x['m_Index'],'texture slot');unique(samplers,lambda x:x['bindPoint'],'sampler slot')
-    return dict(m_ConstantBuffers=buffers,m_ConstantBufferBindings=bindings,m_TextureParams=textures,m_Samplers=samplers)
+    unique(resources+textures,lambda x:x['m_Index'],'SRV slot')
+    unique(resources,lambda x:x['resolved_name'],'buffer name')
+    result=dict(m_ConstantBuffers=buffers,m_ConstantBufferBindings=bindings,m_TextureParams=textures,m_Samplers=samplers)
+    if resources:result['m_BufferParams']=resources
+    return result
 
 def resolve_common(common, names):
     def walk(v):
@@ -134,7 +142,7 @@ def merge(decoded, common):
                 for p in st[g]:nested.append(member_extent(p,g=='m_MatrixMembers'))
             check_extents(nested,stride)
         check_extents(extents,cb['m_Size']);result.append(cb)
-    merged={g:combine(decoded.get(g,[]),common.get(g,[]),lambda p:p['bindPoint'] if g=='m_Samplers' else p['m_Index']) for g in ('m_TextureParams','m_ConstantBufferBindings','m_Samplers')}
+    merged={g:combine(decoded.get(g,[]),common.get(g,[]),lambda p:p['bindPoint'] if g=='m_Samplers' else p['m_Index']) for g in ('m_TextureParams','m_ConstantBufferBindings','m_Samplers','m_BufferParams')}
     merged['m_ConstantBuffers']=result
     return {k:v for k,v in merged.items() if v}
 
@@ -142,7 +150,7 @@ def check_extents(extents,size):
     extents.sort();require(all(0<=a<b<=size for a,b in extents) and all(a[1]<=b[0] for a,b in zip(extents,extents[1:])), 'overlapping/out-of-range members')
 
 def declaration_inventory(ir):
-    cb={};tex={};sam=set()
+    cb={};tex={};sam=set();structured={}
     for row in ir['instructions']:
         op=row['opcode'];t=[int(x,16) for x in row['tokens']]
         if op==89:
@@ -151,12 +159,24 @@ def declaration_inventory(ir):
             require(len(t)==4 and t[2] not in tex,'unsupported texture declaration');tex[t[2]]=(t[0]>>11)&31
         elif op==90:
             require(len(t)==3 and t[2] not in sam,'unsupported sampler declaration');sam.add(t[2])
-        elif op in (156,157,158,159,160,161,162):raise ValueError('unsupported UAV/buffer declaration')
-    return (ir.get('profile'),cb,tex,sam)
+        elif op==162:
+            require(len(t)==4 and t[:2]==[0x040000a2,0x00107000] and 0<=t[2]<128
+                    and t[2] not in structured and 4<=t[3]<=2048 and t[3]%4==0,'unsupported structured buffer declaration')
+            structured[t[2]]=t[3]
+        elif op in (156,157,158,159,160,161):raise ValueError('unsupported UAV/buffer declaration')
+    require(not structured.keys() & tex.keys(),'overlapping SRV declarations')
+    return (ir.get('profile'),cb,tex,sam,structured)
 
 def verify_declarations(bindings, inventory, stage):
-    profile,cb,tex,sam=inventory
+    profile,cb,tex,sam=inventory[:4]
     require(stage in STAGES and profile in (STAGES[stage]+'_4_0',STAGES[stage]+'_4_1',STAGES[stage]+'_5_0'),'DXBC stage/profile mismatch')
+    structured=inventory[4] if len(inventory)>4 else {}
+    resources=unique(bindings.get('m_BufferParams',[]),lambda x:x['m_Index'],'buffer slot')
+    require(resources.keys()==structured.keys() and not resources.keys() & tex.keys(),'structured buffer declaration slots mismatch')
+    for slot,b in resources.items():
+        require(profile.endswith('_5_0') and b['m_ArraySize']==1,'unsupported structured buffer profile or array')
+        if b['resolved_name']=='unity_ParticleInstanceData':
+            require(structured[slot]==56,'unsupported Unity particle stride')
     buffers={x['resolved_name']:x for x in bindings.get('m_ConstantBuffers',[])}
     slots=unique(bindings.get('m_ConstantBufferBindings',[]),lambda x:x['m_Index'],'CB slot')
     textures=unique(bindings.get('m_TextureParams',[]),lambda x:x['m_Index'],'texture slot')

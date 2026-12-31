@@ -72,7 +72,21 @@ BUILTIN.update({'unity_SpecCube0':'TextureCube<float4>', 'unity_SpecCube1':'Text
                 'unity_ProbeVolumeSH':'Texture3D<float4>','samplerunity_ProbeVolumeSH':'SamplerState'})
 EXPLICIT_BUILTIN={'unity_WorldToLight':'float4x4','unity_Projector':'float4x4','unity_ProjectorClip':'float4x4',
                   'unity_NHxRoughness':'Texture2D<float4>','samplerunity_NHxRoughness':'SamplerState'}
+EXPLICIT_BUILTIN['unity_VertexLightParams']='int4'
 BUILTIN.update(EXPLICIT_BUILTIN)
+# Unity 2022.3.22f1 SpeedTreeBillboardCommon.cginc. Retain the full named
+# buffers even if FXC stripped unused members in this stage.
+BILLBOARD_FIELDS={
+    'UnityBillboardPerCamera':(48,(
+        ('unity_BillboardNormal',0,3,0),('unity_BillboardTangent',16,3,0),
+        ('unity_BillboardCameraParams',32,4,0))),
+    'UnityBillboardPerBatch':(288,(
+        ('unity_BillboardInfo',0,4,0),('unity_BillboardSize',16,4,0),
+        ('unity_BillboardImageTexCoords',32,4,16)))}
+BILLBOARD_LAYOUT={n:(cb,size,off,dim,count) for cb,(size,fields) in BILLBOARD_FIELDS.items()
+                  for n,off,dim,count in fields}
+BUILTIN.update({n:'float'+str(dim)+(f'[{count}]' if count else '')
+                for n,(_,_,_,dim,count) in BILLBOARD_LAYOUT.items()})
 BUILTIN['unity_LODFade']='float4'
 # UnityCG/UnityShaderVariables supply these engine-owned globals.
 BUILTIN.update({'unity_Lightmap_HDR':'float4','unity_ShadowColor':'float4'})
@@ -117,6 +131,19 @@ def grouped_declarations(decls,layouts,used_builtins=(),custom_instancing=None,i
     if PROBE_DECLS.intersection(used_builtins):lines.extend(PROBE_INCLUDE)
     if 'unity_StereoEyeIndex' in used_builtins:
         lines.extend(['#if defined(USING_STEREO_MATRICES)', '#error FACS only qualifies legacy per-frame stereo eye index', '#endif'])
+    for cb,(_,fields) in BILLBOARD_FIELDS.items():
+        if any(n in used_builtins for n,*_ in fields):
+            lines.append('CBUFFER_START('+cb+')')
+            lines.extend('    '+declaration(n,BUILTIN[n]) for n,*_ in fields)
+            lines.append('CBUFFER_END')
+    if 'FACSInstancingDualLOD' in used_builtins:
+        lines.extend(['#if !defined(UNITY_USE_LODFADE_ARRAY) || !defined(UNITY_INSTANCING_SUPPORT_FLEXIBLE_ARRAY_SIZE) || UNITY_WORLDTOOBJECTARRAY_CB != 0 || defined(UNITY_USE_RENDERINGLAYER_ARRAY)',
+                      '#error FACS two-matrix LOD layout not available','#endif'])
+    if 'FACSInstancingLOD' in used_builtins:
+        lines.extend(['#if !defined(UNITY_USE_LODFADE_ARRAY) || !defined(UNITY_INSTANCING_SUPPORT_FLEXIBLE_ARRAY_SIZE) || UNITY_WORLDTOOBJECTARRAY_CB != 1 || defined(UNITY_USE_RENDERINGLAYER_ARRAY)',
+                      '#error FACS SpeedTree LOD instancing layout not available','#endif'])
+    if 'FACSInstancingInverse' in used_builtins:
+        lines.extend(['#if UNITY_WORLDTOOBJECTARRAY_CB != 1','#error FACS inverse instancing layout not available','#endif'])
     if 'FACSInstancingPerDraw0Uniform' in used_builtins:
         lines.extend(['#if !defined(UNITY_ASSUME_UNIFORM_SCALING) || UNITY_WORLDTOOBJECTARRAY_CB != 1 || defined(UNITY_USE_LODFADE_ARRAY) || defined(UNITY_USE_RENDERINGLAYER_ARRAY)', '#error FACS uniform PerDraw0 layout not available', '#endif'])
     if 'FACSInstancingPerDraw2' in used_builtins:
@@ -160,7 +187,7 @@ def grouped_declarations(decls,layouts,used_builtins=(),custom_instancing=None,i
         lines.append('};')
     return lines
 
-# Only the explicitly observed D3D11 two-matrix PerDraw0 layout is accepted.
+# The ordinary two-matrix PerDraw0 and split layouts have separate validators.
 # Use Unity's existing instancing declarations, not a second fake constant buffer.
 INSTANCING_KEY='INSTANCING_ON'
 INSTANCING_FIELDS=('unity_ObjectToWorldArray','unity_WorldToObjectArray')
@@ -176,11 +203,28 @@ def referenced_instancing_remaps(used_builtins, code):
 # UnityInstancing may redefine their names after the include; the original
 # DXBC distinguishes the global and per-instance buffer explicitly.
 RAW_INSTANCING_LAYOUT={**{n:('UnityLighting',768,624+16*i) for i,n in enumerate(('unity_SHAr','unity_SHAg','unity_SHAb','unity_SHBr','unity_SHBg','unity_SHBb','unity_SHC'))},
-                       'unity_LightmapST':('UnityLightmaps',32,0)}
+                       'unity_LightmapST':('UnityLightmaps',32,0),
+                       'unity_DynamicLightmapST':('UnityLightmaps',32,16)}
 
 def raw_instancing_remaps(variant, remapped):
     accepted=set()
     for n in remapped:
+        if n=='unity_ObjectToWorld' and declaration_matched(variant):
+            # Terrain instantiates patch data only. The original matrix is
+            # still a single UnityPerDraw value shared by all patches.
+            b=variant['bindings']
+            cbs=b.get('m_ConstantBuffers',[])
+            structs=[c for c in cbs if c.get('m_StructParams')]
+            if len(structs)!=1 or structs[0]['resolved_name']!='UnityInstancing_Terrain':continue
+            if custom_instance_layout(structs[0])[1:]!=TERRAIN_PATCH:continue
+            matrices=[(c,m) for c in cbs for m in c.get('m_MatrixParams',[]) if m['resolved_name']==n]
+            if len(matrices)!=1:continue
+            c,m=matrices[0]
+            if (c['resolved_name'],c['m_Size'],m['m_Index'],m['m_Type'],m['m_RowCount'],m['m_ArraySize'])==('UnityPerDraw',176,0,0,4,0) and all(
+                    sum(x['resolved_name']==name for x in b['m_ConstantBufferBindings'])==1 for name in ('UnityPerDraw','UnityInstancing_Terrain')):
+                accepted.add(n)
+            continue
+        if n=='unity_DynamicLightmapST' and not declaration_matched(variant):continue
         if n not in RAW_INSTANCING_LAYOUT:continue
         cbname,size,off=RAW_INSTANCING_LAYOUT[n]
         bindings=variant['bindings'];matches=[(cb,p) for cb in bindings.get('m_ConstantBuffers',[]) for p in cb.get('m_VectorParams',[]) if p.get('resolved_name')==n]
@@ -218,6 +262,8 @@ def custom_instance_layout(cb):
     st=sts[0];stride=st['m_StructSize'];need(st['resolved_name']==suffix+'Array' and st['m_Index']==0 and st['m_ArraySize']==2 and cb['m_Size']==2*stride and not st.get('m_MatrixMembers'),'unsupported custom instancing array')
     return suffix,stride,custom_vector_fields(st.get('m_VectorMembers',[]),stride)
 
+TERRAIN_PATCH=(16,((0,'_TerrainPatchInstanceData','float4'),))
+
 def paired_custom_layouts(vv):
     candidates={}; ordinary={}; inconsistent=set()
     for v in vv:
@@ -236,7 +282,8 @@ def paired_custom_layouts(vv):
                     if inst:continue
                     ordinary.setdefault(n,set()).add((cb['m_Size'],custom_vector_fields(cb['m_VectorParams'],cb['m_Size'])))
                 except (ValueError,KeyError,TypeError):inconsistent.add(n)
-    return {n:next(iter(rows)) for n,rows in candidates.items() if n not in inconsistent and len(rows)==1 and ordinary.get(n)==rows}
+    return {n:next(iter(rows)) for n,rows in candidates.items() if n not in inconsistent and len(rows)==1 and
+            (ordinary.get(n)==rows or (n=='Terrain' and n not in ordinary and rows=={TERRAIN_PATCH}))}
 
 def custom_register(fields,stride,array,index,reg):
     # Keep the original DXBC register address, including base instance arithmetic.
@@ -275,6 +322,34 @@ def sh_instancing_layout(cb, keywords):
     st=structs[0];members=st.get('m_VectorMembers',[])
     need(st.get('resolved_name')=='unity_Builtins2Array' and st.get('m_Index')==0 and st.get('m_StructSize')==112 and st.get('m_ArraySize')==2 and not st.get('m_MatrixMembers') and len(members)==7,'unsupported Unity PerDraw2 SH structure')
     need({m.get('resolved_name'):m.get('m_Index') for m in members}=={n:i*16 for i,n in enumerate(SH_INSTANCING_FIELDS)} and all(m.get('m_Type')==0 and m.get('m_Dim')==4 and m.get('m_ArraySize')==0 for m in members),'unsupported Unity PerDraw2 SH members')
+
+def split_instancing_layout(cb,keywords):
+    inverse=cb['resolved_name']=='UnityInstancing_PerDraw1'
+    slot=1 if inverse else 0
+    dual=not inverse and cb['m_Size']==288
+    stride=64 if inverse else 144 if dual else 80
+    sts=cb['m_StructParams']
+    need(cb['resolved_name']==f'UnityInstancing_PerDraw{slot}' and cb['m_Size']==2*stride and
+         not cb.get('m_VectorParams') and not cb.get('m_MatrixParams') and len(sts)==1,'unsupported split instance buffer')
+    st=sts[0]
+    need(st['resolved_name']==f'unity_Builtins{slot}Array' and st['m_Index']==0 and
+         st['m_StructSize']==stride and st['m_ArraySize']==2,'unsupported split instance stride')
+    matrix='unity_WorldToObjectArray' if inverse else 'unity_ObjectToWorldArray'
+    def fields(key,dim):
+        return [(x['resolved_name'],x['m_Index'],x['m_Type'],x[dim],x['m_ArraySize']) for x in st[key]]
+    matrices=[(matrix,0,0,4,0)]
+    if dual:matrices.append(('unity_WorldToObjectArray',64,0,4,0))
+    need(sorted(fields('m_MatrixMembers','m_RowCount'))==matrices,'unsupported split matrix')
+    need(fields('m_VectorMembers','m_Dim')==([] if inverse else [('unity_LODFadeArray',stride-16,0,2,0)]),'unsupported split LOD fields')
+    need(inverse or set(keywords)&{'LOD_FADE_PERCENTAGE','LOD_FADE_CROSSFADE'},'missing LOD fade keyword')
+    return stride//16
+
+def split_register(regs,index,column):
+    if regs==4:return f'asuint(transpose(unity_Builtins1Array[{index}].unity_WorldToObjectArray)[{column}])'
+    if regs==9 and column in ('4','5','6','7'):
+        return f'asuint(transpose(unity_Builtins0Array[{index}].unity_WorldToObjectArray)[{int(column)-4}])'
+    if column==str(regs-1):return f'asuint(float4(unity_Builtins0Array[{index}].unity_LODFadeArray,0.0,0.0))'
+    return f'asuint(transpose(unity_Builtins0Array[{index}].unity_ObjectToWorldArray)[{column}])'
 
 def instancing_register(index):
     name=INSTANCING_FIELDS[(index%8)//4]
@@ -323,7 +398,7 @@ def verify_bool_reads(ir, bindings):
 def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_verified=False,allow_uniform=False,allow_procedural=False,inline_samplers=None,allow_dither=False,modern_matrix_layouts=(),custom_layouts=None,custom_instancing=None):
     src=lower_terminal_switches(src)
     bindings=variant['bindings']; buffers={}; names={}; array_ranges={}; bound_arrays={}; helpers={}; instancing_buffers=set(); bound_instancing=set(); uniform_buffers=set();bound_uniform=set(); lightmap_buffers=set(); bound_lightmap=set(); sh_buffers=set(); bound_sh=set()
-    custom_buffers={};bound_custom={}
+    custom_buffers={};bound_custom={};split_buffers={};bound_split={}
     # FXC folds addresses in untaken branches when dispatching a raw CB
     # index across separately declared global arrays. Bound only the local
     # subscript inside its exact range. The register address stays unchanged.
@@ -359,6 +434,13 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
                     continue
                 lightmap_instancing_layout(cb, variant.get('keywords_from_pass',[]));lightmap_buffers.add(name)
                 if used_builtins is not None:used_builtins.add('FACSInstancingPerDraw2')
+                continue
+            if allow_uniform and declaration_matched(variant) and (name=='UnityInstancing_PerDraw1' or
+                    (name=='UnityInstancing_PerDraw0' and cb.get('m_Size') in (160,288))):
+                regs=split_instancing_layout(cb,variant['keywords_from_pass'])
+                split_buffers[name]=regs
+                need(used_builtins is not None,'split instancing requires layout tracking')
+                used_builtins.add({4:'FACSInstancingInverse',5:'FACSInstancingLOD',9:'FACSInstancingDualLOD'}[regs])
                 continue
             if allow_uniform and name=='UnityInstancing_PerDraw0' and cb.get('m_Size')==128:
                 uniform_instancing_layout(cb);uniform_buffers.add(name)
@@ -418,6 +500,10 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
                 k=off//16+i;need(k not in slots,'overlapping matrix');slots[k]=[f'transpose({n})[{i}].{c}' for c in 'xyzw']
         for p in cb.get('m_VectorParams',[]):
             n=identifier(p['resolved_name']);off=p['m_Index'];dim=p['m_Dim'];typ={0:'float',1:'int',2:'bool'}.get(p['m_Type']);count=p['m_ArraySize'];need((typ in ('float','int') or (typ=='bool' and bool_verified and supported_bool_layout(cb,p))) and 1<=dim<=4 and off>=0 and off%4==0 and off%16+dim*4<=16 and 0<=count<=4096,'unsupported vector '+n)
+            if n=='unity_VertexLightParams':
+                need(modern and name=='$Globals' and cb['m_Size'] in (64,80) and (off,typ,dim,count)==(32,'int',4,0),'unsupported vertex light parameter layout')
+            if n in BILLBOARD_LAYOUT or name in BILLBOARD_FIELDS:
+                need(modern and typ=='float' and BILLBOARD_LAYOUT.get(n)==(name,cb['m_Size'],off,dim,count),'unsupported billboard layout')
             if n=='unity_Lightmap_HDR':
                 need((name,off,typ,dim,count)==('$Globals',0,'float',4,0),'unsupported lightmap HDR layout')
             if n=='unity_ShadowColor':
@@ -450,8 +536,13 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
         if n in lightmap_buffers:bound_lightmap.add(i)
         if n in sh_buffers:bound_sh.add(i)
         if n in custom_buffers:bound_custom[i]=custom_buffers[n]
+        if n in split_buffers:bound_split[i]=split_buffers[n]
     def reg(m):
         i,j=map(int,m.groups())
+        if i in bound_split:
+            regs=bound_split[i]
+            need(0<=j<2*regs,'split instancing static index out of bounds')
+            return split_register(regs,str(j//regs)+'u',str(j%regs))
         if i in bound_custom:
             suffix,stride,fields=bound_custom[i];regs=stride//16;need(0<=j<regs*2,'custom instancing static index out of bounds')
             return custom_register(fields,stride,suffix+'Array',str(j//regs)+'u',j%regs)
@@ -476,6 +567,18 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
     # the existing static register padding policy. Runtime equivalence untested.
     def dynamic(m):
         i,base=int(m[1]),int(m[2]);expr=m[3]
+        if i in bound_split:
+            regs=bound_split[i]
+            need(0<=base<2*regs,'split instancing dynamic base out of bounds')
+            if i not in helpers:
+                h=[f'uint4 {prefix}ReadCB{i}(uint index) {{',f'    uint instanceIndex = index / {regs}u;',f'    uint field = index % {regs}u;']
+                if regs in (5,9):
+                    h.append(f'    if (field == {regs-1}u) return '+split_register(regs,'instanceIndex',str(regs-1))+';')
+                if regs==9:
+                    h.append('    if (field >= 4u) return asuint(transpose(unity_Builtins0Array[instanceIndex].unity_WorldToObjectArray)[field & 3u]);')
+                h.append('    return '+split_register(regs,'instanceIndex','field & 3u')+';')
+                helpers[i]='\n'.join(h+['}'])
+            return f'{prefix}ReadCB{i}({base}u + {expr})'
         if i in bound_custom:
             suffix,stride,fields=bound_custom[i];regs=stride//16;need(0<=base<regs*2,'custom instancing dynamic base out of bounds')
             if i not in helpers:
@@ -961,12 +1064,12 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                     need(native_records is not None and allow_native and allow_sparse,'dither resource audit only')
                     rec={'subshader':si,'passIndex':pi,'model':['LOD_DITHER_TYPED_RESOURCE'],'qualification':'UNVERIFIED_TARGET_INCLUDE_AND_RESOURCE_BINDING'}
                     if rec not in native_records:native_records.append(rec)
-                instancing_layouts.update(used_builtins&{'FACSInstancingPerDraw0','FACSInstancingPerDraw0Uniform'})
+                instancing_layouts.update(used_builtins&{'FACSInstancingPerDraw0','FACSInstancingPerDraw0Uniform','FACSInstancingLOD','FACSInstancingInverse','FACSInstancingDualLOD'})
                 if custom_instancing:
                     need(is_modern and native_records is not None and INSTANCING_KEY in keywords,'custom instancing research only')
-                    rec={'subshader':si,'passIndex':pi,'model':['CUSTOM_INSTANCING_PAIRED_LAYOUT'],'qualification':'UNVERIFIED_TARGET_INSTANCING_LAYOUT','buffers':sorted(custom_instancing)}
+                    rec={'subshader':si,'passIndex':pi,'model':['TERRAIN_PATCH_INSTANCING' if 'Terrain' in custom_instancing and custom_instancing['Terrain']==TERRAIN_PATCH[1] else 'CUSTOM_INSTANCING_PAIRED_LAYOUT'],'qualification':'UNVERIFIED_TARGET_INSTANCING_LAYOUT','buffers':sorted(custom_instancing)}
                     if rec not in native_records:native_records.append(rec)
-                if used_builtins&{'FACSCustomInstancing','FACSInstancingPerDraw0Uniform','FACSInstancingPerDraw0','FACSInstancingPerDraw2','FACSInstancingPerDraw2SH','unity_BaseInstanceID','unity_InstanceCount'}:
+                if used_builtins&{'FACSInstancingDualLOD','FACSInstancingLOD','FACSInstancingInverse','FACSCustomInstancing','FACSInstancingPerDraw0Uniform','FACSInstancingPerDraw0','FACSInstancingPerDraw2','FACSInstancingPerDraw2SH','unity_BaseInstanceID','unity_InstanceCount'}:
                     need(INSTANCING_KEY in keywords or (uses_procedural and 'PROCEDURAL_INSTANCING_ON' in keywords),'instancing buffer outside instancing branch');uses_instancing=True
                 if 'unity_StereoEyeIndex' in used_builtins:
                     need(not (set(keywords)&{INSTANCING_KEY,'PROCEDURAL_INSTANCING_ON','DOTS_INSTANCING_ON','UNITY_SINGLE_PASS_STEREO','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON'}),'legacy stereo index outside desktop/multipass domain')
@@ -989,8 +1092,15 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                 blocks.append((keywords,marker_lines+declaration_lines+code))
                 if (missing or is_modern) and not geometry and not tessellation and not uses_procedural and len(code)>=2 and all(x.startswith('#undef ') for x in code[:-2]) and all(not x.startswith('#error ') for x in code[-2:]):
                     sections.append(tuple(map(tuple,(marker_lines,declaration_lines,code[:-2],code[-2:-1],code[-1:]))))
+            split_layout=instancing_layouts&{'FACSInstancingLOD','FACSInstancingInverse'}
+            if 'FACSInstancingDualLOD' in instancing_layouts:
+                need(not split_layout and 'FACSInstancingPerDraw0Uniform' not in instancing_layouts and native_records is not None,'mixed two-matrix LOD layout')
+                native_records.append({'subshader':si,'passIndex':pi,'model':['DUAL_MATRIX_LOD'],'qualification':'UNVERIFIED_TARGET_INSTANCING_LAYOUT'})
+            if split_layout:
+                need('FACSInstancingPerDraw0' not in instancing_layouts and not uses_procedural and native_records is not None,'mixed split instancing layout')
+                native_records.append({'subshader':si,'passIndex':pi,'model':sorted(split_layout),'qualification':'UNVERIFIED_TARGET_INSTANCING_LAYOUT'})
             if 'FACSInstancingPerDraw0Uniform' in instancing_layouts:
-                need(allow_native and instancing_layouts=={'FACSInstancingPerDraw0Uniform'} and native_records is not None,'mixed uniform instancing layout')
+                need(allow_native and instancing_layouts-split_layout=={'FACSInstancingPerDraw0Uniform'} and native_records is not None,'mixed uniform instancing layout')
                 native_records.append({'subshader':si,'passIndex':pi,'model':['UNIFORM_PERDRAW0'],'qualification':'UNVERIFIED_TARGET_INSTANCING_LAYOUT'})
             if uses_procedural:
                 need(native_records is not None,'procedural instancing requires qualification record')
@@ -1036,7 +1146,7 @@ def assemble(root,s,report,namespace,resolve=None,validation_plan=None,allow_spa
                 # Unity recognizes the standard instancing feature and provides the built-in buffers.
                 need(pragmas.count('#pragma multi_compile _ INSTANCING_ON')==1,'unexpected instancing directive')
                 pragmas=[('#pragma multi_compile_instancing' if x=='#pragma multi_compile _ INSTANCING_ON' else x) for x in pragmas]
-            if 'FACSInstancingPerDraw0Uniform' in instancing_layouts:pragmas.append('#pragma instancing_options assumeuniformscaling')
+            if split_layout or 'FACSInstancingPerDraw0Uniform' in instancing_layouts:pragmas.append('#pragma instancing_options assumeuniformscaling')
             lines+=['   '+x for x in pragmas+fog_directives]
             # The original UnityCG legacy sampler2D helper is unused by lifted
             # code. Hide only that include declaration in this offline audit.
@@ -1317,7 +1427,7 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
             write_shader_metadata(root/s['folder'], f, item, r, diagnostics,modern_rows.get(s['folder']))
             (f/'Recovery.json').write_text(json.dumps(item,indent=2,ensure_ascii=False),encoding='utf-8');items.append(item)
         summary={'export_version':'0.7.0-preview','observed_sparse_enabled':allow_sparse,'analysis_version':r.get('version'),'input':r['input'],'input_sha256':r['input_sha256'],'analysis':str(root),'selected':len(items),'excluded':len(r['excluded_shaders']),'statuses':dict(collections.Counter(i['status'] for i in items)),'shaders':items}
-        if modern_rows:summary['export_version']='0.7.0-preview-public.19'
+        if modern_rows:summary['export_version']='0.7.0-preview-public.21'
         if probe_source:summary.update(sourceVersionProbe=True,sourceSemantics='UNVALIDATED',runtimeQualification='NOT_RUN',stageOnly=True)
         if reused:summary['reused']=len(reused)
         if not items and target.exists():

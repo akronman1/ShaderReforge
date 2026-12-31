@@ -160,3 +160,20 @@ For ForwardAdd, when the observed domain requires exactly one of all five global
 The Unity 2022.3.22f1 Win64 Built-in D3D11 exporter maps serialized texture dimension 1 to ShaderLab `any`. A named Dependency retains its slot and resolves the target through the shader graph. Duplicate slots and cyclic references are rejected. Duplicate shader names require a unique local PathID in the same serialized file. The two transparent VertexLit aliases resolve to Legacy Shaders only when a local target is absent.
 
 With `--modern --observed-sparse`, the exporter may retain a reference to a known Unity engine shader when its recovered target is unavailable. The exact allowlist is in `dependency_graph.py`. A partial named dependency requires a local pointer and a target generated in the same export. A partial UsePass requires a unique pass, a source hash matching the plan, matching coverage counts and explicit missing-state guards. The consuming shader has an experimental status. See `dependencies` in Recovery.json and `researchDependencies` in ValidationPlan.json. Check the target plan and SparseCoverage.json before using a partial pass. Engine references require the corresponding built-in shader at runtime. Import alone cannot establish rendering equivalence.
+
+## public.20 Unity constant buffers
+
+The 2022.3.22f1 Win64 Built-in D3D11 exporter recognizes the following layouts in modern player subprograms.
+
+- TerrainArray uses one float4 patch property per 16-byte instance. A separate 176-byte UnityPerDraw buffer can supply the shared object matrix at byte 0. Both bindings are required for the raw matrix read.
+- SpeedTree PerDraw0 stores a 4x4 object matrix followed by a float2 LOD fade at byte 64 with an 80-byte stride. PerDraw1 uses 64-byte inverse matrices. Dynamic register reads retain the original instance index arithmetic. Target layout guards check Unity instancing macros.
+- UnityBillboardPerCamera and UnityBillboardPerBatch retain the complete 48-byte and 288-byte declarations, including 16 UV rectangles.
+- unity_VertexLightParams uses an int4 at offset 32 in 64- or 80-byte globals. unity_DynamicLightmapST uses a float4 at offset 16 in UnityLightmaps.
+
+Unknown layouts remain blocked. A passing stage check demonstrates successful keyword selection and compilation. Runtime buffer population and visual equivalence still require rendering tests.
+
+## public.21 Structured buffer extraction
+
+A type 2 player parameter records the name and register of a single read-only buffer. The exporter checks each t-register against its shader model 5 DXBC declaration. A structured element has a stride of 4 to 2048 bytes divisible by four. Unity particle instances require the observed 56-byte stride. Other buffers use the stride declared by the program. Names can change between variants using the same register. Raw resources, UAVs, ambiguous slots and unrecognized layouts remain unsupported in this mapping.
+
+The two-matrix LOD layout uses 144 bytes per instance. It stores object-to-world and world-to-object at offsets 0 and 64 followed by two fade components at offset 128. This layout is independent of procedural visibility buffers. Compiling a variant does not verify how a renderer populates the buffers.

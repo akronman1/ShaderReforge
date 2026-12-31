@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.0-preview-public.21
+
+- Decode type 2 buffer bindings from Unity 2022.3.22f1 D3D11 player subprograms. Verify structured SRV declarations and slot ownership against DXBC.
+- Recover procedural particle and visibility buffers while preserving the original stride and variant-specific names.
+- Handle two-matrix PerDraw0 arrays with LOD fade in the ninth register.
+
+## 0.7.0-preview-public.20
+
+- Recover the Built-in Terrain patch buffer with its original per-draw object matrix and support global dynamic lightmap transforms in instanced variants.
+- Handle split SpeedTree instancing buffers, LOD fade, and billboard camera and batch properties.
+- Validate the two observed vertex-light parameter layouts for Terrain details.
+
 ## 0.7.0-preview-public.19
 
 - Restore Any texture dimensions and named ShaderLab dependencies for the modern profile.
