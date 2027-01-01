@@ -5,5 +5,8 @@ edition = "2021"
 publish = false
 license = "OSL-3.0"
 
+[dependencies]
+lzma-rust2 = { version = "=0.21.0", default-features = false, features = ["std", "optimization"] }
+
 [lib]
 crate-type = ["cdylib"]

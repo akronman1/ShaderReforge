@@ -1,4 +1,9 @@
 //! Optional Windows x64 hot paths. No file I/O or retained pointers.
+mod dxbc;
+mod hlsl;
+mod lzma;
+mod transform;
+mod variants;
 use std::slice;
 
 type Checked<T> = Result<T, ()>;
@@ -191,3 +196,6 @@ mod tests {
         assert!(s.visit(0, 0).is_err());
     }
 }
+
+#[cfg(test)]
+mod pipeline_tests;

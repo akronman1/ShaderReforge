@@ -27,3 +27,7 @@ OSL-3.0 covers ShaderReforge itself. It does not automatically license the input
 ## dev.2 independent reference review
 
 Public RED_SIM repositories were consulted as external references for keyword declarations and layout investigation. Reference revisions are documented in the historical public.8 validation materials retained in repository history. No RED_SIM shader source, library, asset or runtime dependency is incorporated in this distribution. Original authorship and applicable upstream terms are unchanged.
+
+## Optional Rust backend
+
+The experimental native library uses [lzma-rust2 0.21.0](https://crates.io/crates/lzma-rust2/0.21.0) under Apache-2.0. Cargo resolves this dependency separately. The Unity package does not include the compiled DLL.

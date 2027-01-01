@@ -1,5 +1,6 @@
 """Validated DXBC container and lossless token IR (not a high-level decompiler)."""
 import struct, collections
+import native_bridge
 
 MAX_CONTAINER = 32 * 1024**2
 MAX_IR_WORDS = 1_000_000
@@ -84,6 +85,10 @@ def analyze(data):
         if n!=len(b)//4:raise ValueError('token count mismatch')
         if n>MAX_IR_WORDS:raise ValueError('DXBC IR word budget exceeded')
         report['format']='DXBC';report['profile']=f'{STAGES.get(ver>>16,"type"+str(ver>>16))}_{(ver>>4)&15}_{ver&15}'
+        decoded=native_bridge.instructions(b,OPCODES)
+        if decoded is not None:
+            report['instructions']=decoded
+            continue
         i=2
         while i<n:
             if len(report['instructions'])>=MAX_INSTRUCTIONS:raise ValueError('DXBC IR instruction budget exceeded')

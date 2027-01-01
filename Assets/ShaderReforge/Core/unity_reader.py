@@ -124,6 +124,10 @@ def decompress(data, size, mode):
         if len(data)<5: raise ValueError('invalid LZMA header')
         p=data[0]; dictionary=int.from_bytes(data[1:5], 'little')
         if p>=225 or dictionary>MAX_BLOCK: raise ValueError('invalid LZMA properties')
+        if _NATIVE:
+            from native_bridge import expand
+            result=expand(data,5,len(data)-5,size,p,dictionary)
+            if result is not None:return result
         dec=lzma.LZMADecompressor(format=lzma.FORMAT_RAW,filters=[dict(id=lzma.FILTER_LZMA1,dict_size=dictionary,lc=p%9,lp=(p//9)%5,pb=p//45)])
         out=dec.decompress(data[5:], max_length=size+1)
     else: raise ValueError(f'unsupported compression {mode}')
@@ -152,6 +156,11 @@ def spool_lzma(data, offset, compressed_size, size, file):
     header = data[offset:offset+5]
     p = header[0]; dictionary = int.from_bytes(header[1:5], 'little')
     if p >= 225 or dictionary > MAX_BLOCK: raise ValueError('invalid LZMA properties')
+    if _NATIVE:
+        from native_bridge import expand
+        if expand(data,offset+5,compressed_size-5,size,p,dictionary,file):
+            file.flush()
+            return DiskBlock(file,size)
     dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[dict(id=lzma.FILTER_LZMA1, dict_size=dictionary, lc=p%9, lp=(p//9)%5, pb=p//45)])
     pos = offset+5; end = offset+compressed_size; written = 0
     while not dec.eof:

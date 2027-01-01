@@ -1,5 +1,6 @@
 """Exact desktop variant domains. No invented stages or missing combinations."""
 import itertools, re, math
+import native_bridge
 from modern_bindings import QUALIFICATION, declaration_matched
 STEREO={'UNITY_SINGLE_PASS_STEREO','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON'}
 class VariantError(ValueError): pass
@@ -130,6 +131,10 @@ def paired_domain(variants,allow_tessellation=False):
     keys=[stage_keys(table) for table in tables]
     active=set().union(*(set().union(*t) for t in tables))
     keys=[k&active for k in keys]
+    # For small tables marshalling costs more than the set operations.
+    if max(map(len,tables))>=64:
+        matched=native_bridge.match(tables,keys)
+        if matched is not None:return matched
     # One observed stage must explicitly provide the complete keyword domain.
     # Its projection must equal each other stage domain. Never Cartesian-join
     # independent stage variants for which no complete pair/triple was observed.
@@ -148,6 +153,8 @@ def projected_desktop_domain(variants):
     active=set().union(*a,*b)
     ak,bk=(stage_keys(t)&active for t in (a,b));shared=ak&bk
     require((shared or all("modern_stage_mask" in v for v in variants)) and ak-bk and bk-ak,'stage projection lacks independent shared domain')
+    matched=native_bridge.match((a,b),(ak,bk),project=True)
+    if matched is not None:return matched
     require({k&shared for k in a}=={k&shared for k in b},'stage projection shared domains differ')
     buckets={}
     for k,v in b.items():buckets.setdefault(k&shared,[]).append((k,v))

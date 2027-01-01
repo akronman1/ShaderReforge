@@ -1,4 +1,5 @@
 """Conservative desktop ShaderLab assembly with exact keyword domains and cached DXBC relift. No Unity runtime dependency."""
+import native_bridge
 import os, collections, json, re, hashlib, shutil, uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -633,8 +634,6 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
     src=re.sub(r'\bfacs_b(\d+)\[(\d+)\]',reg,src)
     src=re.sub(r'\bfacs_b(\d+)\[\((\d+)u \+ (\([^\[\]\n]+?\)\.x)\)\]',dynamic,src)
     need(not re.search(r'\bfacs_b\d+\b',src),'dynamic/unresolved constant indexing')
-    # A full float matrix row needs no round trip through uint bits.
-    src=re.sub(r'\basfloat\(asuint\((transpose\([A-Za-z_]\w*\)\[[0-3]\])\)\.xyzw\)',r'\1',src)
     tex={};sam={}
     for t in bindings.get('m_TextureParams',[]):
         i=t['m_Index'];n=identifier(t['resolved_name']);s=t['m_SamplerIndex'];need(i not in tex,'duplicate texture index');tex[i]=n
@@ -664,6 +663,12 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
     src=re.sub(r'^struct facs_struct\d+ \{[^\n]*\};\n','',src,flags=re.M)
     src=re.sub(r'^((?:Texture\w+|Buffer)<(?:float|int|uint)4>|StructuredBuffer<facs_struct\d+>|ByteAddressBuffer) facs_t(\d+) : register\(t\d+\);\n',texture,src,flags=re.M)
     src=re.sub(r'^(Sampler\w+) facs_s(\d+) : register\(s\d+\);\n',sampler,src,flags=re.M)
+    emitted=native_bridge.hlsl_stage(src,prefix,tex,sam)
+    if emitted is not None:
+        need(not re.search(r'\bfacs_(?:cb|t|s)\d+\b',emitted),'unresolved texture/sampler')
+        return '\n'.join(helpers.values())+'\n'+emitted if helpers else emitted
+    # A full float matrix row needs no round trip through uint bits.
+    src=re.sub(r'\basfloat\(asuint\((transpose\([A-Za-z_]\w*\)\[[0-3]\])\)\.xyzw\)',r'\1',src)
     src=re.sub(r'\bfacs_t(\d+)\b',lambda m:tex[int(m[1])],src);src=re.sub(r'\bfacs_s(\d+)\b',lambda m:sam[int(m[1])],src)
     need(not re.search(r'\bfacs_(?:cb|t|s)\d+\b',src),'unresolved texture/sampler')
     for old,new in [('Input',prefix+'Input'),('Output',prefix+'Output'),('main',prefix),('facs_icb',prefix+'ICB'),('facs_ftou',prefix+'FToU'),('facs_ftoi',prefix+'FToI')]:src=re.sub(r'\b'+old+r'\b',new,src)
@@ -845,9 +850,15 @@ def emit_variant_blocks(blocks,dynamic,fog_aliases,sections=None):
     retain their original per-variant preprocessing context. Unsupported
     shapes or non-beneficial factoring retain the old emitter verbatim.
     """
+    selectors=[]
+    if len(blocks)>1:
+        selectors=native_bridge.selectors(blocks,dynamic,fog_aliases) if len(blocks)>=32 else None
+        if selectors is None:
+            selectors=[('#if ' if i==0 else '#elif ')+condition(k,dynamic,fog_aliases)
+                       for i,(k,_) in enumerate(blocks)]
     legacy=[]
     for bi,(keywords,block) in enumerate(blocks):
-        if len(blocks)>1:legacy.append(('#if ' if bi==0 else '#elif ')+condition(keywords,dynamic,fog_aliases))
+        if selectors:legacy.append(selectors[bi])
         legacy+=block
     if len(blocks)>1:legacy+=['#else','#error FACS unexpected keyword combination','#endif']
     if len(blocks)<2 or sections is None or len(sections)!=len(blocks):return legacy
@@ -873,7 +884,7 @@ def emit_variant_blocks(blocks,dynamic,fog_aliases,sections=None):
     # Clear internal macros even if a compiler invocation defined them.
     for macro in [active,*macros]:result.append('#undef '+macro)
     for bi,((keywords,_),row) in enumerate(zip(blocks,sections)):
-        result.append(('#if ' if bi==0 else '#elif ')+condition(keywords,dynamic,fog_aliases))
+        result.append(selectors[bi])
         result.extend(row[0]);result.append('#define '+active+' 1')
         for i,table in enumerate(tables):
             if len(table)>1:result.append('#define '+macros[i]+' '+str(indices[i][bi]))

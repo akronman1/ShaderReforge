@@ -2,6 +2,7 @@
   "assetGuids": {
     "023997f15f185a65800b2678589f6fbd": "Assets/ShaderReforge/package.json",
     "0503a9fa4efc481caeba57d4c7d5ab8e": "Assets/ShaderReforge/Editor/RecoveryDashboard.cs",
+    "17db213097e6469dbbf4626caefe67b4": "Assets/ShaderReforge/Core/native_bridge.py",
     "18f1004d91677a2418b234c373dc1331": "Assets/ShaderReforge/Core/sampler_research.py",
     "2e9f463f129c8ae44a37dcc67d0740f3": "Assets/ShaderReforge/THIRD_PARTY_NOTICES.md",
     "31140802e0a6a9e4bb842326c292babb": "Assets/ShaderReforge/Core/shaderreforge.py",
@@ -99,8 +100,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/dxbc.py",
-      "sha256": "9094e996b0392fcbd5b131814ddc282d73dd4b41aad02df2597f77776936f23b",
-      "size": 6094
+      "sha256": "44722ff013be67a8894a3d1130f417e05d1c12247fe96ce7598648144983d5c9",
+      "size": 6265
     },
     {
       "path": "Assets/ShaderReforge/Core/dxbc.py.meta",
@@ -168,9 +169,19 @@
       "size": 155
     },
     {
+      "path": "Assets/ShaderReforge/Core/native_bridge.py",
+      "sha256": "1fd5189e78802effdc2e9fc881c79500a0205cca60bf697457b1c9fb1007cd2c",
+      "size": 4833
+    },
+    {
+      "path": "Assets/ShaderReforge/Core/native_bridge.py.meta",
+      "sha256": "ca9286de46ecd038028e23274c6110a73d26a77a58399c8a1ffa858ad85d4874",
+      "size": 152
+    },
+    {
       "path": "Assets/ShaderReforge/Core/project_export.py",
-      "sha256": "7592eeab945ef2ece0a16d9d3129d207a3fa2d233fdab23b748cbfb386a55789",
-      "size": 120068
+      "sha256": "773da482f672f645ff93fafd9215af1978a4a2738897bef468ead2c4e9ffc0f3",
+      "size": 120538
     },
     {
       "path": "Assets/ShaderReforge/Core/project_export.py.meta",
@@ -289,8 +300,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/unity_reader.py",
-      "sha256": "241b92aa748104bd195bdeca6d4665d24fb49b1fef570bcb01d32329de348871",
-      "size": 34621
+      "sha256": "9599154ee27a7fb9c32876fd1d4e2a9c1448b9a7fe0af22ae119b49ef2bc1583",
+      "size": 34995
     },
     {
       "path": "Assets/ShaderReforge/Core/unity_reader.py.meta",
@@ -299,8 +310,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/variant_export.py",
-      "sha256": "582a619f2ffe014b595c69fd3cb5873d8bf709f9077633a3b442fa9b6ec68481",
-      "size": 34008
+      "sha256": "78d2446b75ceb139ed9cf4ffccb6fd8b9bc121dc1112caaf15030221d3825347",
+      "size": 34330
     },
     {
       "path": "Assets/ShaderReforge/Core/variant_export.py.meta",
