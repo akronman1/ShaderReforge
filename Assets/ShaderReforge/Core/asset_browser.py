@@ -82,12 +82,23 @@ def object_page(rows, page, query):
     start=page*PAGE
     entries=[]
     total=0
+    counts=dict(shaders=0, compute=0, builtins=0, postprocessing=0)
+    if shaders_only:
+        from selection import selection_reason
     for row in rows:
         if shaders_only and row["classId"] not in (48,72):continue
+        if shaders_only:
+            reason=selection_reason(row["name"]) if row["classId"]==48 else None
+            counts["shaders" if row["classId"]==48 else "compute"]+=1
+            if reason=="KNOWN_BUILTIN_NAME":counts["builtins"]+=1
+            if reason=="KNOWN_POSTPROCESSING_NAMESPACE":counts["postprocessing"]+=1
+            if reason:row=dict(row,exclusion=reason)
         if query and query not in f'{row["kind"]} {row["name"]} {row["id"]}'.casefold():continue
         if start<=total<start+PAGE:entries.append(row)
         total+=1
-    return dict(objects=entries,total=total,pageSize=PAGE)
+    result=dict(objects=entries,total=total,pageSize=PAGE)
+    if shaders_only:result.update(counts)
+    return result
 
 
 def compute_details(obj):
@@ -155,11 +166,165 @@ def serialized_entry(files,node):
     return name,data
 
 
+def catalog_page(rows, page, query, operation):
+    if operation != 'catalog':
+        return object_page(rows, page, query)
+    from selection import selection_reason
+    items=[]
+    for row in rows:
+        if row["classId"] not in (48,72):
+            continue
+        if row["classId"] == 48:
+            row["exclusion"]=selection_reason(row["name"]) or ""
+        items.append(row)
+    return dict(objects=items,total=len(items),pageSize=len(items))
+
+
+def attach_report(body, path, source, project):
+    import hashlib
+    digest=hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024*1024), b""):
+            digest.update(chunk)
+    sha=digest.hexdigest()
+    body["outputKey"]=sha[:12]
+    root=Path(project)/"Assets"/"RecoveredShaders"/sha[:12]
+    prefix=hashlib.sha256(source.encode()).hexdigest()[:8]+"_"
+    try:
+        report=json.loads((root/"ExportReport.json").read_bytes())
+        if report.get("input_sha256")!=sha:
+            return
+        folders={}
+        for record in report["shaders"]:
+            folder=record["folder"]
+            if folder.startswith(prefix) and Path(folder).name==folder:
+                folders[folder.split("_",2)[1]]=folder
+    except (OSError,ValueError,TypeError,KeyError,IndexError,AttributeError):
+        return
+    for row in body["objects"]:
+        if row["classId"]!=48:continue
+        folder=folders.get(row["id"])
+        if not folder:
+            continue
+        try:
+            plan=json.loads((root/folder/"ValidationPlan.json").read_bytes())
+            row["variants"]=sum(len(p["variants"]) for p in plan["passes"])
+        except (OSError,ValueError,TypeError,KeyError):
+            continue
+
+
+def shader_metadata(index,pid):
+    """Skip bindings and bytecode, including large Unity 2019 parameter arrays."""
+    from unity_reader import (Reader,Span,DecodeBudget,MAX_BLOCK,MAX_VALUE_DEPTH,
+                              MAX_SHADER_NAME_SCAN,skip_value,value)
+    offset,size,cl,tree=index.objects[pid]
+    if cl!=48:return index.read(pid)
+    if tree is None or size>MAX_BLOCK:raise ValueError('shader metadata unavailable')
+    reader=Reader(Span(index.data,offset,size),index.endian)
+    budget=DecodeBudget()
+    steps=[MAX_SHADER_NAME_SCAN]
+    fields={'m_ParsedForm','m_SubShaders','m_Passes','progVertex','progFragment','progGeometry',
+            'progHull','progDomain','progRayTracing','m_SubPrograms','m_PlayerSubPrograms'}
+    leaves={'m_Name','m_KeywordNames','m_NameIndices','m_KeywordIndices','m_GlobalKeywordIndices',
+            'm_LocalKeywordIndices','m_SerializedKeywordStateMask','m_GpuProgramType'}
+
+    def extract(node,depth=0):
+        if depth>MAX_VALUE_DEPTH:raise ValueError('shader nesting exceeds limit')
+        kind,_,_,flags,children=node
+        budget.charge(values=1,heap=64)
+        if kind=='Array' or (children and children[0][0]=='Array'):
+            array=node if kind=='Array' else children[0]
+            count=reader.count(budget.values)
+            budget.charge(heap=16*count)
+            result=[extract(array[4][1],depth+1) for _ in range(count)]
+            if array[3]&0x4000:reader.align()
+        else:
+            result={}
+            for child in children:
+                key=child[1]
+                if key in leaves:
+                    result[key]=value(reader,child,budget,depth+1)
+                elif key in fields:
+                    result[key]=extract(child,depth+1)
+                else:
+                    skip_value(reader,child,steps)
+            budget.charge(heap=72*len(result))
+        if flags&0x4000:reader.align()
+        return result
+
+    data=extract(tree)
+    if reader.pos!=size:raise ValueError('incomplete shader metadata')
+    return data
+
+
+def catalog_variants(obj, cl):
+    """Count desktop keyword combinations per pass without decoding GPU blobs."""
+    from collections import Counter
+    from variant_export import STEREO
+    if cl==72:
+        return sum(len(k['uniqueVariants']) if 'uniqueVariants' in k else int('code' in k)
+                   for g in obj['variants'] for k in g['kernels'])
+    parsed=obj['m_ParsedForm']
+    total=0
+    for sub in parsed['m_SubShaders']:
+        for pa in sub['m_Passes']:
+            names=pa.get('m_NameIndices',[])
+            if isinstance(names,dict):names=names.items()
+            pairs=((v['first'],v['second']) if isinstance(v,dict) else v for v in names)
+            legacy={int(index):label for label,index in pairs}
+            stages=[]
+            for stage in ('progVertex','progFragment','progGeometry','progHull','progDomain','progRayTracing'):
+                prog=pa.get(stage) or {}
+                players=prog.get('m_PlayerSubPrograms',[])
+                programs=[sp for group in players for sp in group] or prog.get('m_SubPrograms',[])
+                if not programs:continue
+                desktop=[sp for sp in programs if sp.get('m_GpuProgramType') in range(15,23)]
+                keys=set()
+                modern=any(players) and parsed.get("m_KeywordNames")
+                for sp in desktop or programs:
+                    if modern:
+                        key=frozenset(parsed['m_KeywordNames'][i] for i in sp['m_KeywordIndices'])
+                    else:
+                        key=frozenset(legacy.get(i,i) for field in ('m_KeywordIndices','m_GlobalKeywordIndices','m_LocalKeywordIndices')
+                                      for i in sp.get(field,[]))
+                    if not key & STEREO:keys.add(key)
+                if keys:
+                    mask=prog.get('m_SerializedKeywordStateMask')
+                    scope=({parsed['m_KeywordNames'][i] for i in mask}
+                           if mask and parsed.get('m_KeywordNames') else set().union(*keys))
+                    stages.append((keys,scope))
+            # Shared switches must agree. Independent stage switches can combine.
+            if len(stages)==2:
+                (a,ak),(b,bk)=stages
+                shared=ak & bk
+                buckets=Counter(k & shared for k in b)
+                total+=sum(buckets[k & shared] for k in a)
+            elif stages:
+                total+=max(len(keys) for keys,_ in stages)
+    return total
+
+
+def catalog_row(pid,cl,size,read,name):
+    try:
+        obj=read()
+        label=(obj.get('m_ParsedForm') or {}).get('m_Name') or obj.get('m_Name','')
+        count=catalog_variants(obj,cl)
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError):
+        try:label=name()
+        except (ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError):label=""
+        count=-1
+    return dict(object_row(pid,cl,size,label),variants=count)
+
+
 def native(path, operation, node, pid, page, query):
     with input_files(path) as (info,files):
         if operation=='outline':return outline(info,files)
         _,data=serialized_entry(files,node)
         index=SerializedFile(data)
+        if operation=='catalog':
+            rows=(catalog_row(key,cl,size,lambda:shader_metadata(index,key),lambda:index.name(key,extended=True))
+                  for key,(_,size,cl,_) in index.objects.items() if cl in (48,72))
+            return dict(catalog_page(rows,page,query,operation),unity=index.unity)
         if operation=='objects':
             # Unfiltered pages only touch object metadata and names on that page.
             rows=(object_row(pid,cl,size,index.name(pid) if query and cl in (21,48,72) else '')
@@ -183,16 +348,20 @@ def fallback(path, operation, node, pid, page, query):
         name,source=serialized_entry(files,node)
         asset=unitypy_serialized(name,source)
     unity=str(asset.unity_version)
-    if operation=='objects':
+    if operation in ('objects','catalog'):
         rows=[]
         for obj in asset.objects.values():
             cl=int(obj.type.value)
+            if operation=='catalog' and cl in (48,72):
+                rows.append(catalog_row(obj.path_id,cl,obj.byte_size,lambda:unitypy_value(obj),
+                                        lambda:unitypy_value(obj,name_only=True)))
+                continue
             name=''
             if cl in (21,48,72):
                 try:name=unitypy_value(obj,name_only=True)
                 except (AttributeError,ValueError,TypeError):pass
             rows.append(object_row(obj.path_id,cl,obj.byte_size,name))
-        return dict(object_page(rows,page,query),unity=unity,target=str(asset.target_platform),reader='UnityPy',
+        return dict(catalog_page(rows,page,query,operation),unity=unity,target=str(asset.target_platform),reader='UnityPy',
                     version=asset.header.version,typeTree='Embedded' if asset._enable_type_tree else 'Stripped')
     obj=asset.objects.get(pid)
     if obj is not None and int(obj.type.value) in (21,48,72):
@@ -204,11 +373,13 @@ def fallback(path, operation, node, pid, page, query):
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation',choices=('discover','outline','objects','details'))
+    parser.add_argument('operation',choices=('discover','outline','objects','details','catalog'))
     parser.add_argument('paths',nargs='+')
     parser.add_argument('--node',type=int,default=0)
     parser.add_argument('--id',type=int,default=0)
     parser.add_argument('--page',type=int,default=0)
+    parser.add_argument('--project',default='')
+    parser.add_argument('--source',default='')
     parser.add_argument('--query',default='')
     parser.add_argument('--reader',choices=('native','unitypy'),default='native')
     args=parser.parse_args(argv)
@@ -219,6 +390,8 @@ def main(argv=None):
             if len(args.paths)!=1 or args.page<0:raise ValueError('Choose one input and a valid page')
             reader=native if args.reader=='native' else fallback
             result=reader(args.paths[0],args.operation,args.node,args.id,args.page,args.query)
+        if args.operation=='catalog' and args.project:
+            attach_report(result,args.paths[0],args.source,args.project)
         print(json.dumps(result,ensure_ascii=True,separators=(',',':')),flush=True)
         return 0
     except Exception as ex:

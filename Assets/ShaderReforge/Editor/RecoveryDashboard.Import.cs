@@ -30,7 +30,7 @@ namespace ShaderReforge.Editor
         private void StartChecks(bool deep = false, ShaderRow only = null)
         {
             StopChecks();
-            if (only == null) { failuresOnly = false; page = 0; }
+            if (only == null) { failuresOnly = false; tableScroll = Vector2.zero; }
             profileWarning = Application.unityVersion != "2022.3.22f1" ||
                 Application.platform != RuntimePlatform.WindowsEditor ||
                 SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11 ||
@@ -176,7 +176,7 @@ namespace ShaderReforge.Editor
                     if (GUILayout.Button(T("Check variants", "Варианты"))) Defer(() => StartChecks(true));
                 }
                 if (GUILayout.Button((failuresOnly ? T("Show all", "Показать все") : T("Errors", "Ошибки")) + " (" + rows.Count(Failed) + ")"))
-                    Defer(() => { failuresOnly = !failuresOnly; view = 1; page = filter = 0; search = ""; scroll = Vector2.zero; });
+                    Defer(() => { failuresOnly = !failuresOnly; view = 1; tableScroll = Vector2.zero; filter = 0; search = ""; scroll = Vector2.zero; });
             }
         }
 

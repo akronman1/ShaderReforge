@@ -34,7 +34,7 @@ namespace ShaderReforge.Editor
         private float fraction;
         private double started;
         private bool selective;
-        private bool technical;
+
         private bool windowVisible;
 
         [Serializable] private sealed class Discovery { public Input[] inputs; public string[] errors; }
@@ -58,21 +58,23 @@ namespace ShaderReforge.Editor
             public bool serialized;
             public string name;
             [NonSerialized] public bool open;
-            [NonSerialized] public int page;
+
             [NonSerialized] public ObjectPage objects;
         }
         [Serializable] private sealed class ObjectPage
         {
-            public int total, pageSize, version;
+            public int total;
+            public string outputKey;
             public string unity, target, typeTree;
             public AssetObject[] objects;
         }
         [Serializable] private sealed class AssetObject
         {
-            public string id, kind, name;
-            public int classId;
+            public string id, kind, name, exclusion;
+            public int classId, variants;
+            [NonSerialized] public Node source;
             public long size;
-            [NonSerialized] public Details details;
+
         }
         [Serializable] private sealed class Details
         {
@@ -114,12 +116,13 @@ namespace ShaderReforge.Editor
         private static string NewOutput(string project) =>
             Path.Combine(project, "ShaderReforgeAnalysis", DateTime.Now.ToString("yyyyMMdd_HHmmss_fff"));
 
-        private static string PathField(string label, string value, bool folder = false)
+        private string PathField(string label, string value, bool folder = false)
         {
+            EditorGUILayout.LabelField(label, EditorStyles.miniLabel);
             using (new EditorGUILayout.HorizontalScope())
             {
-                string edited = EditorGUILayout.TextField(label, value);
-                if (!GUILayout.Button("Browse…", GUILayout.Width(85))) return edited;
+                string edited = EditorGUILayout.TextField(value, GUILayout.MinWidth(45));
+                if (!GUILayout.Button(T("Browse…", "Выбрать…"), GUILayout.Width(85))) return edited;
                 string chosen = folder ? EditorUtility.OpenFolderPanel(label, "", "") :
                     EditorUtility.OpenFilePanel(label, "", "");
                 return string.IsNullOrEmpty(chosen) ? edited : chosen;
@@ -137,221 +140,322 @@ namespace ShaderReforge.Editor
             else Poll();
         }
 
+        private Vector2 settingsScroll;
+        private bool russian;
+        private int filter;
+        private string T(string en, string ru) => russian ? ru : en;
+        private AssetObject[] catalog = Array.Empty<AssetObject>();
+        private string outputKey = "";
+
+        private static Color Surface(byte dark, byte light)
+        {
+            byte shade = EditorGUIUtility.isProSkin ? dark : light;
+            return new Color32(shade, shade, shade, 255);
+        }
+
+        private bool Excluded(AssetObject item) =>
+            (excludeKnown && item.exclusion == "KNOWN_BUILTIN_NAME") ||
+            (excludePostprocessing && item.exclusion == "KNOWN_POSTPROCESSING_NAMESPACE");
+
+        private static string Key(AssetObject item) => item.source.name + "\0" + item.id;
+
+        private bool Checked(Input input, AssetObject item) =>
+            selective ? input.selected.ContainsKey(Key(item)) : item.classId == 48 && !Excluded(item);
+
+        private void Select(Input input, AssetObject item, bool value)
+        {
+            if (value) input.selected[Key(item)] = new Selection { file = item.source.name, id = item.id };
+            else input.selected.Remove(Key(item));
+        }
+
+        private void Manual(Input input)
+        {
+            if (selective) return;
+            input.selected.Clear();
+            foreach (var item in catalog)
+                if (Checked(input, item)) Select(input, item, true);
+            selective = true;
+        }
+
+        private void PickFile() => OpenInputs(new[] { EditorUtility.OpenFilePanel(T("Open Unity file", "Файл Unity"), "", "") });
+
+        private void Commands(Input input)
+        {
+            var menu = new GenericMenu();
+            menu.AddItem(new GUIContent(T("Results", "Результаты")), false, RecoveryDashboard.Open);
+            menu.AddItem(new GUIContent(russian ? "English" : "Русский"), false,
+                () => EditorPrefs.SetBool("ShaderReforge.DashboardRussian", !russian));
+            menu.AddItem(new GUIContent(T("Log", "Журнал")), showLog, () => { showLog = !showLog; Repaint(); });
+            if (Directory.Exists(runOutput))
+                menu.AddItem(new GUIContent(T("Analysis folder", "Папка анализа")), false, () => EditorUtility.RevealInFinder(runOutput));
+            if (exports.Count > 0)
+                menu.AddItem(new GUIContent(T("Shader folder", "Папка шейдеров")), false, () => EditorUtility.RevealInFinder(exports[0]));
+            if (input != null && process == null)
+            {
+                menu.AddItem(new GUIContent(T("Clear", "Очистить")), false, () => {
+                    inputs.Clear();
+                    ClearBrowser();
+                    result = "";
+                    Repaint();
+                });
+                menu.AddItem(new GUIContent("UnityPy"), input.fallback, () => {
+                    input.fallback = !input.fallback;
+                    input.selected.Clear();
+                    input.outline = null;
+                    ClearBrowser();
+                    OpenContainer(input);
+                });
+            }
+            menu.ShowAsContext();
+        }
+
+        private void ClearBrowser()
+        {
+            catalog = Array.Empty<AssetObject>();
+            outputKey = search = "";
+            filter = 0;
+            scroll = Vector2.zero;
+            selective = false;
+        }
+
         private void OnGUI()
         {
             windowVisible = true;
-            if (Event.current.type == EventType.Layout) Poll();
-            EditorGUILayout.LabelField("ShaderReforge", EditorStyles.boldLabel);
-            EditorGUILayout.LabelField("From bytecode to source. | 0.7.0-preview-public.24", EditorStyles.miniLabel);
+            if (Event.current.type == EventType.Layout)
+            {
+                Poll();
+                russian = EditorPrefs.GetBool("ShaderReforge.DashboardRussian", true);
+            }
+            var input = inputs.FirstOrDefault();
+            float width = position.width;
+            bool wide = width >= 715;
+            float listWidth = wide ? width - 260 : width;
+            float bottom = (process != null || HasMessage() ? 26 : 0) + (showLog ? 95 : 0);
+            float height = position.height - bottom - 27;
+            float listHeight = wide ? height : Mathf.Max(115, height * .54f);
+            EditorGUI.DrawRect(new Rect(0, 0, width, 27), Surface(65, 201));
+            if (GUI.Button(new Rect(width - 30, 3, 26, 21), new GUIContent("⋮", T("Results and options", "Результаты и настройки"))))
+                Commands(input);
             using (new EditorGUI.DisabledScope(process != null))
             {
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    if (GUILayout.Button("Open File…"))
-                        OpenInputs(new[] { EditorUtility.OpenFilePanel("Open Unity file", "", "") });
-                    if (GUILayout.Button("Clear", GUILayout.Width(60))) { inputs.Clear(); result = ""; search = ""; }
-                }
-                var drop = GUILayoutUtility.GetRect(0, 35, GUILayout.ExpandWidth(true));
-                GUI.Box(drop, "Drop one AssetBundle or Unity file here");
-                var evt = Event.current;
-                if (process == null && drop.Contains(evt.mousePosition) && (evt.type == EventType.DragUpdated || evt.type == EventType.DragPerform))
-                {
-                    DragAndDrop.visualMode = DragAndDropVisualMode.Copy;
-                    if (evt.type == EventType.DragPerform)
-                    {
-                        DragAndDrop.AcceptDrag();
-                        OpenInputs(DragAndDrop.paths);
-                    }
-                    evt.Use();
-                }
-                bool choose = GUILayout.Toolbar(selective ? 1 : 0, new[] { "All custom shaders", "Choose shaders" }) == 1;
-                if (choose && !selective && inputs.Count == 1 && inputs[0].outline == null && process == null)
-                    OpenContainer(inputs[0]);
-                selective = choose;
-                if (selective && inputs.Count == 1)
-                {
-                    using (new EditorGUILayout.HorizontalScope())
-                    {
-                        search = EditorGUILayout.TextField("Shader name or ID", search);
-                        if (GUILayout.Button("Find", GUILayout.Width(60))) SearchOpenFiles();
-                        if (GUILayout.Button("Uncheck all", GUILayout.Width(95))) inputs[0].selected.Clear();
-                    }
-                }
+                DrawSource(input, width);
+                DrawCatalog(input, listWidth, listHeight);
+                Rect side = wide ? new Rect(listWidth, 27, 260, height) :
+                    new Rect(0, 27 + listHeight, width, height - listHeight);
+                DrawOptions(input, side);
             }
-            scroll = EditorGUILayout.BeginScrollView(scroll, GUILayout.MinHeight(95), GUILayout.ExpandHeight(true));
-            using (new EditorGUI.DisabledScope(process != null))
-            {
-                if (inputs.Count == 0) EditorGUILayout.HelpBox("Open a file to recover its shaders.", MessageType.Info);
-                foreach (var input in inputs)
-                {
-                    EditorGUILayout.LabelField(Path.GetFileName(input.path), EditorStyles.boldLabel);
-                    if (selective) DrawInput(input);
-                    else EditorGUILayout.HelpBox("Recover all matching shaders. Switch to Choose shaders to check individual names.", MessageType.Info);
-                }
-            }
-            EditorGUILayout.EndScrollView();
-
-            var loadable = inputs.Count(i => i.format != "Unrecognized");
-            var selected = inputs.Sum(i => i.selected.Count);
-            using (new EditorGUI.DisabledScope(process != null))
-            {
-                settings = EditorGUILayout.Foldout(settings, "Advanced settings", true);
-                if (settings)
-                {
-                    output = PathField("Output directory", output, true);
-                    if (GUILayout.Button("Choose a new project output"))
-                        output = NewOutput(Path.GetDirectoryName(Application.dataPath));
-                    python = PathField("Python 3.10+ (blank = auto)", python);
-                    external = PathField("External DXBC tool (optional)", external);
-                    exportProject = EditorGUILayout.ToggleLeft("Create recovered shaders in Assets", exportProject);
-                    if (exportProject)
-                    {
-                        partial = EditorGUILayout.ToggleLeft("Include partial keyword variants", partial);
-                        legacyExport = EditorGUILayout.ToggleLeft("Use legacy export paths and shader names", legacyExport);
-                        if (!legacyExport)
-                        {
-                            modern = EditorGUILayout.ToggleLeft("Reconstruct Unity 2022.3.22f1 D3D11 PlayerSubPrograms", modern);
-                            if (modern && partial)
-                                EditorGUILayout.HelpBox("Includes inferred stage pairs and partial keyword sets. Review ValidationPlan.json before use.", MessageType.Info);
-                        }
-                    }
-                }
-                if (settings) {
-                EditorGUI.BeginChangeCheck();
-                excludeKnown = EditorGUILayout.ToggleLeft(new GUIContent("Exclude known Unity built-in shaders", "Exact Unity 2022.3.22f1 names, including editor resources and legacy particle aliases. Choose shaders to recover a custom shader with a matching name."), excludeKnown);
-                excludePostprocessing = EditorGUILayout.ToggleLeft("Exclude Unity PostProcessing shaders", excludePostprocessing);
-                if (EditorGUI.EndChangeCheck())
-                {
-                    EditorPrefs.SetBool(Pref + "ExcludeKnown", excludeKnown);
-                    EditorPrefs.SetBool(Pref + "ExcludePostprocessing", excludePostprocessing);
-                }
-                EditorGUILayout.LabelField("Exclusions apply to All custom shaders only.", EditorStyles.miniLabel);
-                }
-                using (new EditorGUI.DisabledScope(loadable == 0 || (selective && selected == 0)))
-                    if (GUILayout.Button(selective ? $"Recover checked shaders ({selected})" : "Recover all custom shaders", GUILayout.Height(30)))
-                        StartDecompile(!selective);
-            }
+            float y = position.height - bottom;
             if (process != null)
             {
-                EditorGUI.ProgressBar(EditorGUILayout.GetControlRect(false, 22), fraction,
-                    activity + "   " + (int)(EditorApplication.timeSinceStartup - started) + " s");
-                if (GUILayout.Button("Cancel")) Cancel();
+                EditorGUI.ProgressBar(new Rect(4, y, width - 100, 21), fraction, activity);
+                if (GUI.Button(new Rect(width - 92, y, 88, 21), T("Cancel", "Отмена"))) Cancel();
             }
-            EditorGUILayout.HelpBox(string.IsNullOrEmpty(result) ? "Ready." : result, MessageType.Info);
-            using (new EditorGUILayout.HorizontalScope())
+            else if (HasMessage())
             {
-                // Directory existence can change independently of the Editor GUI event loop.
-                // Always reserve both controls; only their enabled state may change.
-                bool outputExists = Directory.Exists(runOutput);
-                using (new EditorGUI.DisabledScope(!outputExists))
-                    if (GUILayout.Button("Open output folder") && outputExists) EditorUtility.RevealInFinder(runOutput);
-                bool hasExport = exports.Count > 0;
-                using (new EditorGUI.DisabledScope(!hasExport))
-                    if (GUILayout.Button("Open recovered shaders") && hasExport) EditorUtility.RevealInFinder(Path.GetDirectoryName(exports[0]));
+                GUI.Label(new Rect(5, y, width - 105, 22), new GUIContent(result, result), EditorStyles.miniLabel);
+                if (GUI.Button(new Rect(width - 98, y, 94, 21), T("Results", "Результаты"))) RecoveryDashboard.Open();
             }
-            if (GUILayout.Button("View recovery results")) RecoveryDashboard.Open();
-            showLog = EditorGUILayout.Foldout(showLog, "Log", true);
             if (showLog)
             {
-                logScroll = EditorGUILayout.BeginScrollView(logScroll, GUILayout.Height(110));
-                EditorGUILayout.TextArea(log, GUILayout.ExpandHeight(true));
+                GUILayout.BeginArea(new Rect(0, position.height - 95, width, 95));
+                logScroll = EditorGUILayout.BeginScrollView(logScroll);
+                EditorGUILayout.TextArea(log);
                 EditorGUILayout.EndScrollView();
+                GUILayout.EndArea();
             }
         }
 
-        private void DrawInput(Input input)
+        private bool HasMessage() => !string.IsNullOrEmpty(result);
+
+        private void DrawSource(Input input, float width)
         {
-            using (new EditorGUI.IndentLevelScope())
+            string file = input == null ? T("Open file…", "Открыть файл…") : Path.GetFileName(input.path);
+            int suffix = file.IndexOf("-Asset-", StringComparison.OrdinalIgnoreCase);
+            if (suffix > 0) file = file.Substring(0, suffix).Replace("World-", "").Replace('-', ' ') + Path.GetExtension(file);
+            float size = Mathf.Clamp(EditorStyles.popup.CalcSize(new GUIContent(file)).x + 14, 140, width - 310);
+            if (GUI.Button(new Rect(7, 3, size, 22), new GUIContent(file, input?.path), EditorStyles.popup)) PickFile();
+            if (input != null && GUI.Button(new Rect(size + 13, 3, 102, 21), T("Change file", "Другой файл"))) PickFile();
+            var right = new GUIStyle(EditorStyles.miniLabel) { alignment = TextAnchor.MiddleRight };
+            if (input != null) GUI.Label(new Rect(width - 220, 4, 182, 19), input.format + "    " + input.outline?.unity, right);
+            var evt = Event.current;
+            if (process == null && (evt.type == EventType.DragUpdated || evt.type == EventType.DragPerform))
             {
-                if (input.outline == null && process == null && GUILayout.Button("List shaders")) OpenContainer(input);
-                technical = EditorGUILayout.Foldout(technical, "Reader details", true);
-                if (technical)
+                DragAndDrop.visualMode = DragAndDropVisualMode.Copy;
+                if (evt.type == EventType.DragPerform)
                 {
-                if (input.outline == null || input.outline.reader != "UnityPy")
-                {
-                    if (input.format != "Unrecognized" && GUILayout.Button("Read with optional UnityPy", GUILayout.Width(185)))
-                    {
-                        input.fallback = true;
-                        input.outline = null;
-                        input.selected.Clear();
-                        OpenContainer(input);
-                    }
+                    DragAndDrop.AcceptDrag();
+                    OpenInputs(DragAndDrop.paths);
                 }
-                else if (GUILayout.Button("Use native reader", GUILayout.Width(185)))
-                {
-                    input.fallback = false;
-                    input.outline = null;
-                    input.selected.Clear();
-                    OpenContainer(input);
-                }
-                var outline = input.outline;
-                if (outline != null) EditorGUILayout.LabelField(outline.format + " - Unity " + outline.unity);
-                }
-                if (input.outline == null) return;
-                foreach (var node in input.outline.files)
-                {
-                    if (!node.serialized || node.objects == null) continue;
-                    if (node.objects.total > 0) DrawNode(input, node);
-                }
+                evt.Use();
             }
         }
 
-        private void DrawNode(Input input, Node node)
+        private bool Matches(AssetObject item)
         {
-            using (new EditorGUI.IndentLevelScope())
+            if (filter == 3 ? item.classId != 72 : item.classId != 48) return false;
+            if (filter == 1 && Excluded(item) || filter == 2 && !Excluded(item)) return false;
+            return search.Length == 0 || item.name.IndexOf(search, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                item.id.Contains(search) || (item.exclusion ?? "").IndexOf(search, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private void DrawCatalog(Input input, float width, float height)
+        {
+            var field = new Rect(7, 34, width - 201, 22);
+            GUI.SetNextControlName("ShaderSearch");
+            EditorGUI.BeginChangeCheck();
+            search = EditorGUI.TextField(field, search, EditorStyles.toolbarSearchField);
+            if (search.Length == 0 && GUI.GetNameOfFocusedControl() != "ShaderSearch")
+                GUI.Label(new Rect(23, 35, field.width - 22, 18), T("Search by name or ID", "Поиск по имени или ID"), EditorStyles.miniLabel);
+            filter = EditorGUI.Popup(new Rect(width - 188, 35, 122, 21), filter,
+                new[] { T("All shaders", "Все шейдеры"), T("Custom", "Пользовательские"), T("Excluded", "Исключённые"), "ComputeShader" });
+            if (EditorGUI.EndChangeCheck()) scroll = Vector2.zero;
+            if (GUI.Button(new Rect(width - 61, 33, 55, 22), T("Reset", "Сброс")))
             {
-                if (node.objects == null)
+                GUI.FocusControl(null);
+                search = "";
+                filter = 0;
+                scroll = Vector2.zero;
+            }
+            var visible = catalog.Where(Matches).ToArray();
+            EditorGUI.DrawRect(new Rect(0, 62, width, 23), Surface(42, 178));
+            bool all = visible.Length > 0 && visible.All(item => Checked(input, item));
+            using (new EditorGUI.DisabledScope(visible.Length == 0))
+            {
+                if (GUI.Toggle(new Rect(9, 65, 16, 18), all, GUIContent.none) != all)
                 {
-                    if (GUILayout.Button("Read objects", GUILayout.Width(100))) ReadObjects(input, node, 0);
-                    return;
-                }
-                var page = node.objects;
-                EditorGUILayout.LabelField(node.name, EditorStyles.miniLabel);
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    if (GUILayout.Button("Check page", GUILayout.Width(100)))
-                        foreach (var shader in page.objects.Where(x => x.classId == 48 || x.classId == 72))
-                            input.selected[node.name + "\0" + shader.id] = new Selection { file = node.name, id = shader.id };
-                    using (new EditorGUI.DisabledScope(node.page == 0))
-                        if (GUILayout.Button("Previous", GUILayout.Width(70))) ReadObjects(input, node, node.page - 1);
-                    using (new EditorGUI.DisabledScope((node.page + 1L) * page.pageSize >= page.total))
-                        if (GUILayout.Button("Next", GUILayout.Width(60))) ReadObjects(input, node, node.page + 1);
-                    EditorGUILayout.LabelField($"Page {node.page + 1}   {page.total:N0} matches", EditorStyles.miniLabel);
-                }
-                foreach (var item in page.objects)
-                {
-                    using (new EditorGUILayout.HorizontalScope())
-                    {
-                        if (item.classId == 48 || item.classId == 72)
-                        {
-                            string key = node.name + "\0" + item.id;
-                            bool selected = input.selected.ContainsKey(key);
-                            if (GUILayout.Toggle(selected, GUIContent.none, GUILayout.Width(17)) != selected)
-                            {
-                                if (selected) input.selected.Remove(key);
-                                else input.selected[key] = new Selection { file = node.name, id = item.id };
-                            }
-                        }
-                        EditorGUILayout.LabelField($"{item.kind}   {item.details?.name ?? item.name}   #{item.id}");
-                        if ((item.classId == 21 || item.classId == 48 || item.classId == 72) && GUILayout.Button(item.details == null ? "Details" : "Hide", GUILayout.Width(65)))
-                        {
-                            if (item.details == null) ReadDetails(input, node, item);
-                            else item.details = null;
-                        }
-                    }
-                    if (item.details == null) continue;
-                    using (new EditorGUI.IndentLevelScope())
-                    {
-                        foreach (var program in item.details.programs ?? Array.Empty<ProgramInfo>())
-                            EditorGUILayout.LabelField($"Slot {program.slot}   {program.format} × {program.count}   " +
-                                (program.format == "DXBC" ? "DXBC backend, bindings required" : "GPU payload analysis"), EditorStyles.miniLabel);
-                        foreach (var reference in item.details.references ?? Array.Empty<string>())
-                            EditorGUILayout.LabelField(reference, EditorStyles.miniLabel);
-                        foreach (var error in item.details.errors ?? Array.Empty<string>())
-                            EditorGUILayout.LabelField(error, EditorStyles.miniLabel);
-                    }
+                    Manual(input);
+                    foreach (var item in visible) Select(input, item, !all);
                 }
             }
+            GUI.Label(new Rect(30, 63, 180, 21), T("Shader", "Шейдер"));
+            GUI.Label(new Rect(width - 192, 63, 105, 21), T("Processing", "Обработка"));
+            var right = new GUIStyle(EditorStyles.miniLabel) { alignment = TextAnchor.MiddleRight };
+            GUI.Label(new Rect(width - 91, 63, 83, 21), new GUIContent(T("Variants", "Варианты"), T("From the last export", "По последнему экспорту")), right);
+            float viewport = Mathf.Max(22, height - 80);
+            if (visible.Length == 0 && process == null)
+                GUI.Label(new Rect(0, 90, width, 40), input == null ? T("Drop an AssetBundle here", "Перетащите AssetBundle сюда") :
+                    T("No matches", "Совпадений нет"), EditorStyles.centeredGreyMiniLabel);
+            float content = width - (visible.Length * 23 > viewport ? 16 : 0);
+            scroll = GUI.BeginScrollView(new Rect(0, 85, width, viewport), scroll, new Rect(0, 0, content, visible.Length * 23));
+            int first = Mathf.Max(0, Mathf.FloorToInt(scroll.y / 23));
+            int end = Mathf.Min(visible.Length, first + Mathf.CeilToInt(viewport / 23) + 1);
+            for (int i = first; i < end; i++)
+            {
+                var item = visible[i];
+                float y = i * 23;
+                bool selected = Checked(input, item);
+                EditorGUI.DrawRect(new Rect(0, y, content, 23), i % 2 == 0 ? Surface(56, 205) : Surface(51, 194));
+                if (GUI.Toggle(new Rect(9, y + 3, 16, 18), selected, GUIContent.none) != selected)
+                {
+                    Manual(input);
+                    Select(input, item, !selected);
+                }
+                string label = string.IsNullOrEmpty(item.name) ? item.kind + " #" + item.id : item.name;
+                if (GUI.Button(new Rect(30, y + 2, width - 226, 20), new GUIContent(label, label + "  #" + item.id), EditorStyles.label))
+                    ReadDetails(input, item.source, item);
+                GUI.Label(new Rect(width - 192, y + 2, 110, 20), Excluded(item) && !selected ? T("Excluded", "Исключён") : item.kind, EditorStyles.miniLabel);
+                GUI.Label(new Rect(content - 65, y + 2, 59, 20), item.variants < 0 ? "—" : item.variants.ToString("N0"), right);
+            }
+            GUI.EndScrollView();
+            float footer = height + 5;
+            EditorGUI.DrawRect(new Rect(0, footer, width, 22), Surface(42, 178));
+            GUI.Label(new Rect(8, footer, 240, 21), T("Showing ", "Показано ") + visible.Length + T(" of ", " из ") +
+                catalog.Count(item => item.classId == (filter == 3 ? 72 : 48)), EditorStyles.miniLabel);
+            GUI.Label(new Rect(width - 185, footer, 175, 21), T("Selected ", "Выбрано ") + catalog.Count(item => Checked(input, item)), right);
+        }
+
+        private void DrawOptions(Input input, Rect area)
+        {
+            EditorGUI.DrawRect(area, Surface(54, 194));
+            EditorGUI.DrawRect(new Rect(area.x, area.y, area.x > 0 ? 2 : area.width, area.x > 0 ? area.height : 2), Surface(33, 143));
+            GUILayout.BeginArea(new Rect(area.x + 10, area.y + 9, area.width - 18, Mathf.Max(40, area.height - 12)));
+            settingsScroll = EditorGUILayout.BeginScrollView(settingsScroll, GUILayout.Height(Mathf.Max(40, area.height - 15)));
+            GUILayout.Label(T("Recovery settings", "Параметры запуска"), EditorStyles.boldLabel);
+            GUILayout.Space(7);
+            EditorGUI.DrawRect(EditorGUILayout.GetControlRect(false, 1), Surface(34, 144));
+            GUILayout.Space(8);
+            GUILayout.Label(T("Recovery scope", "Область восстановления"), EditorStyles.miniLabel);
+            using (new EditorGUI.DisabledScope(input == null))
+            {
+                bool manual = GUILayout.Toolbar(selective ? 1 : 0, new[] { T("All custom", "Все из списка"), T("Manual", "Вручную") }) == 1;
+                if (manual != selective)
+                {
+                    if (manual) Manual(input);
+                    else selective = false;
+                }
+            }
+            GUILayout.Space(10);
+            int found = catalog.Count(item => item.classId == 48);
+            int count = catalog.Count(item => Checked(input, item));
+            CountLine(T("Found", "Найдено"), found);
+            CountLine(T("Built-ins and effects", "Встроенные и эффекты"), catalog.Count(Excluded));
+            CountLine(T("To recover", "К восстановлению"), count);
+            if (filter == 3)
+                EditorGUILayout.HelpBox(T("Compute kernels are analyzed automatically in all mode. Select individual kernels manually.",
+                    "В общем режиме ComputeShader анализируются автоматически. Для выборочного запуска отметьте нужные объекты."), MessageType.Info);
+            GUILayout.Space(8);
+            EditorGUI.DrawRect(EditorGUILayout.GetControlRect(false, 1), Surface(34, 144));
+            GUILayout.Space(9);
+            GUILayout.Label(T("Output", "Папка экспорта"), EditorStyles.miniLabel);
+            string destination = exportProject && !legacyExport ? "Assets/RecoveredShaders/" + outputKey : output;
+            var pathStyle = new GUIStyle(EditorStyles.wordWrappedMiniLabel) { padding = new RectOffset(8, 8, 6, 6) };
+            var box = EditorGUILayout.GetControlRect(false, Mathf.Max(35, pathStyle.CalcHeight(new GUIContent(destination), area.width - 40)));
+            EditorGUI.DrawRect(box, Surface(41, 213));
+            GUI.Label(box, destination, pathStyle);
+            GUILayout.Space(9);
+            using (new EditorGUI.DisabledScope(input == null || input.format == "Unrecognized" || (selective && count == 0)))
+            {
+                var button = EditorGUILayout.GetControlRect(false, 29);
+                EditorGUI.DrawRect(button, GUI.enabled ? new Color32(52, 109, 161, 255) : Surface(75, 156));
+                var style = new GUIStyle(EditorStyles.whiteBoldLabel) { alignment = TextAnchor.MiddleCenter };
+                if (GUI.Button(button, T("Recover", "Восстановить") + (count > 0 ? "  " + count : "") + "   →", style))
+                    StartDecompile(!selective);
+            }
+            GUILayout.Space(6);
+            settings = EditorGUILayout.Foldout(settings, T("Advanced settings", "Расширенные настройки"), true);
+            if (settings) DrawAdvanced();
+            EditorGUILayout.EndScrollView();
+            GUILayout.EndArea();
+        }
+
+        private static void CountLine(string label, int value)
+        {
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                GUILayout.Label(label);
+                GUILayout.FlexibleSpace();
+                GUILayout.Label(value.ToString("N0"), EditorStyles.boldLabel);
+            }
+        }
+
+        private void DrawAdvanced()
+        {
+            output = PathField(T("Output directory", "Папка анализа"), output, true);
+            if (GUILayout.Button(T("Choose a new project output", "Новая папка проекта")))
+                output = NewOutput(Path.GetDirectoryName(Application.dataPath));
+            python = PathField(T("Python 3.10+ (blank = auto)", "Python 3.10+ (пусто — авто)"), python);
+            external = PathField(T("External DXBC tool (optional)", "Внешний декомпилятор DXBC"), external);
+            exportProject = EditorGUILayout.ToggleLeft(T("Create recovered shaders in Assets", "Создать шейдеры в Assets"), exportProject);
+            if (exportProject)
+            {
+                partial = EditorGUILayout.ToggleLeft(T("Include partial keyword variants", "Включить неполные наборы вариантов"), partial);
+                legacyExport = EditorGUILayout.ToggleLeft(T("Use legacy export paths and shader names", "Старые пути и имена шейдеров"), legacyExport);
+                if (!legacyExport)
+                {
+                    modern = EditorGUILayout.ToggleLeft(T("Reconstruct Unity 2022.3.22f1 D3D11 PlayerSubPrograms", "Unity 2022.3.22f1 · D3D11"), modern);
+                    if (modern && partial)
+                        EditorGUILayout.HelpBox(T("Includes inferred stage pairs and partial keyword sets. Review ValidationPlan.json before use.", "Включены выведенные пары стадий и неполные наборы ключей. Проверьте ValidationPlan.json."), MessageType.Info);
+                }
+            }
+            EditorGUI.BeginChangeCheck();
+            excludeKnown = EditorGUILayout.ToggleLeft(new GUIContent(T("Exclude known Unity built-in shaders", "Исключить встроенные шейдеры Unity"), "Exact Unity 2022.3.22f1 names, including editor resources and legacy particle aliases. Choose shaders to recover a custom shader with a matching name."), excludeKnown);
+            excludePostprocessing = EditorGUILayout.ToggleLeft(T("Exclude Unity PostProcessing shaders", "Исключить PostProcessing"), excludePostprocessing);
+            if (EditorGUI.EndChangeCheck())
+            {
+                EditorPrefs.SetBool(Pref + "ExcludeKnown", excludeKnown);
+                EditorPrefs.SetBool(Pref + "ExcludePostprocessing", excludePostprocessing);
+            }
+            EditorGUILayout.LabelField(T("Exclusions apply to All custom shaders only.", "Исключения действуют в режиме «Все»."), EditorStyles.miniLabel);
         }
 
         private void OpenInputs(string[] paths)
@@ -362,7 +466,7 @@ namespace ShaderReforge.Editor
             RunJson<Discovery>("Scanning files…", "discover " + string.Join(" ", paths.Select(Quote)), value =>
             {
                 inputs.Clear();
-                search = "";
+                ClearBrowser();
                 var input = value.inputs.FirstOrDefault();
                 if (input != null)
                 {
@@ -370,7 +474,7 @@ namespace ShaderReforge.Editor
                     input.open = true;
                     inputs.Add(input);
                     result = input.format;
-                    if (selective && input.format != "Unrecognized") OpenContainer(input);
+                    if (input.format != "Unrecognized") OpenContainer(input);
                 }
                 if (value.errors.Length > 0) result += "\n" + string.Join("\n", value.errors.Take(8));
             });
@@ -393,21 +497,47 @@ namespace ShaderReforge.Editor
             if (open.Count == 0) { if (inputs.Count == 1 && inputs[0].outline == null) OpenContainer(inputs[0]); else result = "No serialized files."; return; }
             void Next()
             {
-                if (open.Count == 0) { result = "Matching shaders: " + inputs.Sum(i => i.outline.files.Sum(n => n.objects?.total ?? 0)); return; }
+                if (open.Count == 0)
+                {
+                    catalog = inputs.SelectMany(i => i.outline.files)
+                        .Where(n => n.objects != null)
+                        .SelectMany(n => n.objects.objects)
+                        .OrderBy(item => Excluded(item))
+                        .ToArray();
+                    result = "";
+                    Repaint();
+                    return;
+                }
                 var (input, node) = open.Dequeue();
-                ReadObjects(input, node, 0, Next);
+                string project = Path.GetDirectoryName(Application.dataPath);
+                string command = $"catalog --node {node.index} --project " + Quote(project) + " --source=" + Quote(node.name);
+                RunJson<ObjectPage>(T("Reading shaders…", "Чтение шейдеров…"), BrowseArgs(command, input), value =>
+                {
+                    node.objects = value;
+                    outputKey = value.outputKey;
+                    foreach (var item in value.objects)
+                    {
+                        item.source = node;
+                        item.name ??= "";
+                    }
+                    Next();
+                });
             }
             Next();
         }
 
-        private void ReadObjects(Input input, Node node, int page, Action next = null) =>
-            RunJson<ObjectPage>("Indexing serialized objects…",
-                BrowseArgs($"objects --node {node.index} --page {page} --query=" + Quote("shader:" + search.Trim()), input),
-                value => { node.page = page; node.objects = value; next?.Invoke(); });
-
         private void ReadDetails(Input input, Node node, AssetObject item) =>
-            RunJson<Details>("Reading object details…", BrowseArgs($"details --node {node.index} --id {item.id}", input),
-                value => item.details = value);
+            RunJson<Details>(T("Reading details…", "Чтение данных…"),
+                BrowseArgs($"details --node {node.index} --id {item.id}", input), value =>
+                {
+                    var lines = new List<string> { node.name, item.kind + " #" + item.id };
+                    foreach (var program in value.programs ?? Array.Empty<ProgramInfo>())
+                        lines.Add($"Slot {program.slot}   {program.format} × {program.count}");
+                    lines.AddRange(value.references ?? Array.Empty<string>());
+                    lines.AddRange(value.errors ?? Array.Empty<string>());
+                    EditorApplication.delayCall += () => EditorUtility.DisplayDialog(value.name ?? item.name,
+                        string.Join("\n", lines), "OK");
+                });
 
         private void RunJson<T>(string label, string args, Action<T> read) where T : class
         {

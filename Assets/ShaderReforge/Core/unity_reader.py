@@ -439,10 +439,12 @@ class SerializedFile:
         if rr.pos!=size:raise ValueError(f'type tree consumed {rr.pos}/{size} bytes')
         return val
 
-    def name(self,pid):
+    def name(self,pid,*,extended=False):
         offset,size,cl,tr=self.objects[pid]
         if tr is None:return ''
         rr=Reader(Span(self.data,offset,size),self.endian)
+        if extended and cl==48:
+            return object_name(rr,tr,cl,max_steps=min(MAX_SHADER_NAME_SCAN,max(100000,size)),strict=True)
         return object_name(rr,tr,cl)
 
 def object_name(rr,tr,cl,*,max_steps=100000,strict=False):

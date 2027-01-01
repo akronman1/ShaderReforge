@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.0-preview-public.27
+
+- Use a scrolling shader catalog with local search, filters, multi-selection and a side panel in the main editor window.
+- Resolve large shader names with the same bounded scan as extraction. Show compute objects through a separate filter.
+- Preview desktop variant counts directly from shader metadata on first open. Prefer validation plans from matching exports when available.
+
+## 0.7.0-preview-public.26
+
+- Show a compact report toolbar, five metrics, a continuously scrolling shader list and a selection inspector in Unity.
+- Include excluded shader names from matching analysis reports. Focus the first blocker and show unresolved Fallback references. Move checks and file commands to the overview and menu.
+
+## 0.7.0-preview-public.25
+
+- Adapt both Unity Editor windows to wide and narrow docks. Place recovery options beside or below the browser and share the language preference.
+- Open export reports in a searchable table. Inspect variant counts per pass, dependencies, diagnostics and validation actions alongside the selected shader. Keep the overview available as a separate tab.
+
 ## 0.7.0-preview-public.24
 
 - Recover additional ORL lightmapped ForwardBase combinations in experimental modern observed-sparse exports. Preserve the recorded fragment program and borrow the vertex program from the matching state without VERTEXLIGHT_ON.
