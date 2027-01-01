@@ -6,6 +6,7 @@
     "18f1004d91677a2418b234c373dc1331": "Assets/ShaderReforge/Core/sampler_research.py",
     "2e9f463f129c8ae44a37dcc67d0740f3": "Assets/ShaderReforge/THIRD_PARTY_NOTICES.md",
     "31140802e0a6a9e4bb842326c292babb": "Assets/ShaderReforge/Core/shaderreforge.py",
+    "345201f685cf4a5d93111e1f6fd8c597": "Assets/ShaderReforge/Core/parallel_jobs.py",
     "351f980946dfb9042bd4e34f299a8235": "Assets/ShaderReforge/Core/project_export.py",
     "3a80b766aeadc5a408169434125156b9": "Assets/ShaderReforge/Core/requirements-modern.txt",
     "3aa0bb41ce9e20648a2eea4b4622745b": "Assets/ShaderReforge/Core/selection.py",
@@ -179,9 +180,19 @@
       "size": 152
     },
     {
+      "path": "Assets/ShaderReforge/Core/parallel_jobs.py",
+      "sha256": "cf49f898214cc318f0f04ddb6856907bba0c264059c3cf701d70062ec9560587",
+      "size": 1632
+    },
+    {
+      "path": "Assets/ShaderReforge/Core/parallel_jobs.py.meta",
+      "sha256": "5a13184c9991f87a1d5e041ef814c2d4b4586cc9ec112c2f627ea9b640086c20",
+      "size": 152
+    },
+    {
       "path": "Assets/ShaderReforge/Core/project_export.py",
-      "sha256": "773da482f672f645ff93fafd9215af1978a4a2738897bef468ead2c4e9ffc0f3",
-      "size": 120538
+      "sha256": "3b41fdaa49efaaf1ef2b39ba8365f083313c684b99c4bbcc1c061a1ff03913e7",
+      "size": 122502
     },
     {
       "path": "Assets/ShaderReforge/Core/project_export.py.meta",
@@ -250,8 +261,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/shader_decompiler.py",
-      "sha256": "98887a9936c9f2ce0740151c4b1816d6f087d5ecadc329fdc9e751f7f0157608",
-      "size": 29115
+      "sha256": "d77ca408bcc55e9269b2d61b71139c9deb6b0ff7633f9ba0d515e06d80979764",
+      "size": 30111
     },
     {
       "path": "Assets/ShaderReforge/Core/shader_decompiler.py.meta",

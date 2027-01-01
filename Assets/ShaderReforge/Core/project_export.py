@@ -1,5 +1,6 @@
 """Conservative desktop ShaderLab assembly with exact keyword domains and cached DXBC relift. No Unity runtime dependency."""
 import native_bridge
+from parallel_jobs import add_workers, worker_pool, export_progress
 import os, collections, json, re, hashlib, shutil, uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -7,7 +8,7 @@ from reconstruct import quote, prop, tags, state, repair_variant_keywords, skele
 from variant_export import plan, directives, condition, inspect_domain, fog_snapshot, expanded_domain
 from switch_lowering import lower_terminal_switches
 from dependency_graph import DependencyGraph, LEGACY_ALIASES, recovered_names, local_targets
-from functools import lru_cache
+from functools import lru_cache, partial
 from modern_bindings import QUALIFICATION, PROBE_QUALIFICATION, declaration_matched
 from dxbc import analyze, full_precision_signature
 from lift2 import lift, operand, swizzle
@@ -1266,7 +1267,7 @@ def write_shader_metadata(source, destination, item, report, diagnostics,modern_
     shutil.copy2(source/'metadata.json',destination/'metadata.json')
 
 
-def export_report(root,project,allow_sparse=False,*, output_parent=None,compatibility=True,experimental_modern=False,modern=False,probe_source=False):
+def export_report(root,project,allow_sparse=False,*, output_parent=None,compatibility=True,experimental_modern=False,modern=False,probe_source=False,workers=1):
     """Keep the original Python API default for existing integrations."""
     project=Path(project).resolve()
     need(not probe_source or (experimental_modern and output_parent is not None and not compatibility),'source version probe requires --stage-export --experimental-modern')
@@ -1274,15 +1275,222 @@ def export_report(root,project,allow_sparse=False,*, output_parent=None,compatib
     need(not experimental_modern or (output_parent is not None and not compatibility),'modern research requires --stage-export and nonlegacy namespace')
     try:
         if output_parent is not None:
-            return _export_report(root,project,allow_sparse,Path(output_parent).resolve(),compatibility,experimental_modern or modern,probe_source)
+            return _export_report(root,project,allow_sparse,Path(output_parent).resolve(),compatibility,experimental_modern or modern,probe_source,workers)
         need((project/'Assets').is_dir() and (project/'ProjectSettings/ProjectVersion.txt').is_file(),'not a Unity project')
         with publish_lock(project):
-            return _export_report(root,project,allow_sparse,None,compatibility,modern)
+            return _export_report(root,project,allow_sparse,None,compatibility,modern,workers=workers)
     except ExportConflict as ex:
         raise Blocked(str(ex)) from ex
 
 
-def _export_report(root,project,allow_sparse,output_parent,compatibility,experimental_modern=False,probe_source=False):
+class _NeedsCoordinator(Exception):
+    """The shader depends on another shader in the same export."""
+
+
+def _make_builder(root,stage,r,namespace,names,published,calibration,allow_sparse,
+                  compatibility,experimental_modern,probe_source,*,pending=None):
+    # Each worker owns a graph. Only the coordinator can recurse across shaders.
+    worker=pending is None
+    results={}
+    diagnostics=[]
+    modern_rows={}
+    completed=set()
+    by_key={s['folder']:s for s in r['shaders']}
+    published_passes={}
+
+    def existing(s):
+        return published.get(Path(s['folder']).name.casefold())
+
+    def checked_existing(s):
+        row,source=existing(s)
+        need(row['original']==s['name'],'published shader identity does not match the saved analysis')
+        name,passes=shader_declarations(source,passes=True)
+        need(name==quote(row['shader'])[1:-1],'published ShaderLab name changed: '+str(source))
+        published_passes[s['folder']]=passes
+        return row
+
+    def read_parsed(s):
+        need(s['folder'] in by_key,'dependency analysis unavailable: '+s['name'])
+        if existing(s) and s['folder'] not in published_passes:checked_existing(s)
+        return json.loads((root/s['folder']/'metadata.json').read_text(encoding='utf-8'))['m_ParsedForm']
+    for s in r['shaders']:
+        if existing(s):
+            names[s['folder']]=existing(s)[0]['shader']
+    graph=DependencyGraph(namespace,r.get('shader_catalog',r['shaders']),read_parsed,names=names,available_passes=published_passes.get)
+    def research_pass(shader,pass_name,*,observed=False,partial=False):
+        # Stage-only exception for an exact, complete named pass of an
+        # otherwise inferred modern candidate. Never permits Fallback.
+        key=shader['folder'];row=results.get(key,{})
+        if observed:
+            if compatibility or not allow_sparse or row.get('status')!='OBSERVED_ONLY_CANDIDATE':return False
+        elif not (experimental_modern and allow_sparse and row.get('experimentalModern') and row.get('status')=='INFERRED_STAGE_CANDIDATE'):return False
+        f=existing(shader)[1].parent if existing(shader) else stage/Path(key).name
+        source=f/'Recovered.shader';plan_path=f/'ValidationPlan.json'
+        if not source.is_file() or not plan_path.is_file():return False
+        vp=json.loads(plan_path.read_text(encoding='utf-8'))
+        if vp.get('shader')!=row['shader'] or not vp.get('observedOnly' if observed else 'inferredStagePairing'):return False
+        if hashlib.sha256(source.read_bytes()).hexdigest()!=vp.get('sourceSha256'):return False
+        matches=[p for p in vp['passes'] if p.get('name','').upper()==pass_name.upper()]
+        if len(matches)!=1 or matches[0].get('pairing') or not matches[0].get('variants'):return False
+        if any(v.get('inferredPair') for v in matches[0]['variants']):return False
+        if vp.get('observedOnly') and not (f/'SparseCoverage.json').is_file():return False
+        selected=matches[0];coverage=f/'SparseCoverage.json'
+        gaps=[p for p in json.loads(coverage.read_text(encoding='utf-8'))['passes']
+              if (p['subshader'],p['passIndex'])==(selected['subshader'],selected['passIndex'])] if coverage.exists() else []
+        if partial:
+            if not observed or len(gaps)!=1 or gaps[0]['observedCount']!=len(selected['variants']):return False
+            if '#error FACS unexpected keyword combination' not in source.read_text(encoding='utf-8'):return False
+        elif gaps:return False
+        name,passes=shader_declarations(source,passes=True)
+        return name==quote(row['shader'])[1:-1] and pass_name.upper() in passes
+    def build(s):
+        key=s['folder']
+        if key in results:return results[key]['status']=='DESKTOP_CANDIDATE'
+        need(key in by_key,'dependency analysis unavailable: '+s['name'])
+        s=by_key[key]
+        if existing(s):
+            row=checked_existing(s)
+            results[key]=row
+            return row['status']=='DESKTOP_CANDIDATE'
+        if not worker and key in pending:
+            outcome=pending.pop(key).result()
+            if outcome is not None:
+                item,evidence=outcome
+                results[key]=item
+                diagnostics.extend(evidence)
+                completed.add(key)
+                return item['status']=='DESKTOP_CANDIDATE'
+        f=stage/Path(key).name;f.mkdir(exist_ok=True);item={'original':s['name'],'folder':f.name}
+        graph.active.add(key);failure_context={}
+        try:
+            plan_rows=[];sparse=[];native=[]
+            if experimental_modern:
+                from modern_bindings import build as build_modern
+                md=json.loads((root/key/'metadata.json').read_text(encoding='utf-8'))
+                if any(prog.get('m_PlayerSubPrograms') for sub in md['m_ParsedForm']['m_SubShaders'] for pa in sub['m_Passes'] for prog in pa.values() if isinstance(prog,dict)):
+                    en=json.loads((root/key/'program_index.json').read_text(encoding='utf-8'))
+                    modern_rows[key]=build_modern(md,en,root,s['unity_version'],s['build_target'],probe_source=probe_source)
+                    item['experimentalModern']=True
+            partial_fallbacks=[]
+            exact_passes=[]
+            partial_passes=[]
+            partial_dependencies=[]
+            qualified=key in modern_rows and not compatibility and not probe_source and s['unity_version']=='2022.3.22f1'
+            def local(candidates):
+                return local_targets(s,md.get('m_Dependencies',[]),candidates)
+            def resolve_reference(ref,kind):
+                target_name=ref.rpartition('/')[0] if kind=='UsePass' else ref
+                if worker and target_name in graph.by_name:
+                    raise _NeedsCoordinator
+                def accept(target):
+                    if build(target):
+                        return True
+                    if kind=='UsePass' and research_pass(target,ref.rsplit('/',1)[1],observed=True):
+                        exact_passes.append(ref)
+                        return True
+                    if qualified and allow_sparse and kind=='Dependency' and local([target]):
+                        # Follow a partial dependency only inside this verified export.
+                        # A stale previously published file cannot qualify here.
+                        row=results[target['folder']]
+                        if not existing(target) and row['status'] in ('OBSERVED_ONLY_CANDIDATE','INFERRED_STAGE_CANDIDATE'):
+                            partial_dependencies.append(ref)
+                            return True
+                    if qualified and allow_sparse and kind=='UsePass' and research_pass(target,ref.rsplit('/',1)[1],observed=True,partial=True):
+                        partial_passes.append(ref)
+                        return True
+                    if kind!='Fallback' or compatibility or not allow_sparse:
+                        return False
+                    row=results[target['folder']]
+                    if row['status']!='OBSERVED_ONLY_CANDIDATE':
+                        return False
+                    partial_fallbacks.append(ref)
+                    return True
+                name=graph.resolve(key,ref,kind,accept,research_pass=research_pass if experimental_modern and allow_sparse else None,
+                                   local=local if qualified else None,modern=qualified,engine=qualified and allow_sparse)
+                if kind=='Dependency':
+                    edge=graph.edges[key][-1]
+                    slot=failure_context.get('slot')
+                    if slot:edge['slot']=slot
+                    if ref in partial_dependencies:
+                        edge['source']='research_partial_dependency'
+                if kind=='UsePass' and ref in partial_passes:
+                    graph.edges[key][-1]['source']='research_partial_usepass'
+                if kind=='UsePass' and ref in exact_passes:
+                    graph.edges[key][-1]['source']='verified_complete_pass_of_observed_target'
+                if kind=='Fallback' and ref in partial_fallbacks:
+                    graph.edges[key][-1]['source']='recovered_observed_only'
+                return name
+            n,src=assemble(root,s,r,namespace,resolve_reference,plan_rows,allow_sparse,sparse,failure_context,True,native,sampler_calibration=calibration,export_name=names[key],qualified_shortcuts=not compatibility,modern_variants=modern_rows.get(key),probe_source=probe_source)
+            (f/'Recovered.shader').write_text(src,encoding='utf-8',newline='\n')
+            inferred=any('INFERRED_STAGE_PAIRING' in rec.get('model',[]) for rec in native)
+            dependency_research=any(e['source'].startswith('research_') for e in graph.edges[key])
+            research_plan={'experimentalModern':True,'runtimeQualification':'NOT_RUN','reconstructionModels':native} if key in modern_rows else {}
+            if any(v.get('modern_qualification')==PROBE_QUALIFICATION for v in modern_rows.get(key,[])):
+                item['sourceVersionProbe']=True
+                research_plan.update(sourceVersionProbe=True,sourceUnityVersion=s['unity_version'],sourceSemantics='UNVALIDATED')
+            if inferred:research_plan['inferredStagePairing']=True
+            if dependency_research:research_plan['researchDependencies']=[e for e in graph.edges[key] if e['source'].startswith('research_')]
+            if partial_fallbacks:
+                research_plan.update(observedOnly=True,partialFallbacks=partial_fallbacks)
+            (f/'ValidationPlan.json').write_text(json.dumps({'version':1,'shader':n,'sourceSha256':hashlib.sha256(src.encode('utf-8')).hexdigest(),'passes':plan_rows,**({'observedOnly':True} if sparse else {}),**research_plan},indent=2,ensure_ascii=False),encoding='utf-8')
+            item.update(status='INFERRED_STAGE_CANDIDATE' if inferred else 'RESEARCH_DEPENDENCY_CANDIDATE' if dependency_research else 'OBSERVED_ONLY_CANDIDATE' if sparse or partial_fallbacks else 'DESKTOP_CANDIDATE',shader=n)
+            if inferred:item['inferredStagePairing']=True
+            if dependency_research:
+                item['researchDependency']=True
+                item['reason']='Experimental links: '+', '.join(e['original'] for e in research_plan['researchDependencies'])
+            if native:item['reconstructionModels']=native
+            if sparse:
+                item['reason']='sparse keyword domain: missing combinations intentionally fail compilation; not eligible for automatic A/B' if inferred else 'sparse keyword domain: observed variants only; missing combinations intentionally fail compilation; not eligible for automatic A/B'
+                if dependency_research:item['reason']+=' Experimental links: '+', '.join(e['original'] for e in research_plan['researchDependencies'])
+                (f/'SparseCoverage.json').write_text(json.dumps({'scope':'Partial experimental shader; missing states are not reconstructed','passes':sparse},indent=2),encoding='utf-8')
+            if partial_fallbacks:
+                item['partialFallbacks']=partial_fallbacks
+                item['reason']=item.get('reason','')+' Partial Fallback: '+', '.join(partial_fallbacks)
+        except (Blocked,KeyError,ValueError,TypeError,IndexError,OSError) as ex:
+            item.update(status='BLOCKED',reason=str(ex))
+            diag={'folder':f.name,'original':s['name'],'reason':str(ex),**failure_context}
+            shas=([diag['sha256']] if 'sha256' in diag else diag.get('programs',[]))
+            if shas:diag['programEvidence']=[diagnostic_program(root,r,sha) for sha in dict.fromkeys(shas)]
+            diagnostics.append(diag)
+        finally:graph.active.remove(key)
+        if graph.edges[key]:item['dependencies']=graph.edges[key]
+        results[key]=item
+        return item['status']=='DESKTOP_CANDIDATE'
+
+    def finish(key):
+        shader=by_key[key]
+        try:
+            build(shader)
+        except _NeedsCoordinator:
+            modern_rows.pop(key,None)
+            graph.edges.pop(key,None)
+            return None
+        item=results[key]
+        if key not in completed:
+            folder=stage/item['folder']
+            write_shader_metadata(root/key,folder,item,r,diagnostics,modern_rows.pop(key,None))
+            (folder/'Recovery.json').write_text(json.dumps(item,indent=2,ensure_ascii=False),encoding='utf-8')
+        if worker:
+            evidence=diagnostics[:]
+            diagnostics.clear()
+            results.pop(key)
+            graph.edges.pop(key,None)
+            return item,evidence
+        return item
+
+    return finish,diagnostics
+
+
+def _init_shader_worker(*settings):
+    global _worker_finish
+    _worker_finish,_=_make_builder(*settings)
+
+
+def _shader_job(key):
+    return _worker_finish(key)
+
+
+def _export_report(root,project,allow_sparse,output_parent,compatibility,experimental_modern=False,probe_source=False,workers=1):
     root=Path(root).resolve();project=Path(project).resolve();need((project/'Assets').is_dir() and (project/'ProjectSettings/ProjectVersion.txt').is_file(),'not a Unity project')
     r=json.loads((root/'report.json').read_text(encoding='utf-8'));need(r['status'] in ('EXTRACTED','PARTIAL'),'analysis did not finish')
     calibration=installed_calibration() if any(s.get('unity_version')==SOURCE_VERSION for s in r['shaders']) else None
@@ -1315,169 +1523,31 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
     published=published_shaders(target,r['input_sha256']) if output_parent is None else {}
     destination=target/('Batch-'+uuid.uuid4().hex) if target.exists() else target
     names=recovered_names(namespace,r.get('shader_catalog',r['shaders']))
-    by_key={s['folder']:s for s in r['shaders']}
-    published_passes={}
-
-    def existing(s):
-        return published.get(Path(s['folder']).name.casefold())
-
-    def checked_existing(s):
-        row,source=existing(s)
-        need(row['original']==s['name'],'published shader identity does not match the saved analysis')
-        name,passes=shader_declarations(source,passes=True)
-        need(name==quote(row['shader'])[1:-1],'published ShaderLab name changed: '+str(source))
-        published_passes[s['folder']]=passes
-        return row
-
     if output_parent is not None:parent.mkdir(parents=True,exist_ok=True)
     # Stage outside Assets, publish once to avoid importing half-written shaders.
     with staging_directory(parent if output_parent is not None else project,'shaderreforge-export-') as tmp:
-        stage=tmp/target.name;stage.mkdir();items=[];results={};diagnostics=[];reused=[];modern_rows={}
-        def read_parsed(s):
-            need(s['folder'] in by_key,'dependency analysis unavailable: '+s['name'])
-            if existing(s) and s['folder'] not in published_passes:checked_existing(s)
-            return json.loads((root/s['folder']/'metadata.json').read_text(encoding='utf-8'))['m_ParsedForm']
-        for s in r['shaders']:
-            if existing(s):
-                names[s['folder']]=existing(s)[0]['shader']
-        graph=DependencyGraph(namespace,r.get('shader_catalog',r['shaders']),read_parsed,names=names,available_passes=published_passes.get)
-        def research_pass(shader,pass_name,*,observed=False,partial=False):
-            # Stage-only exception for an exact, complete named pass of an
-            # otherwise inferred modern candidate. Never permits Fallback.
-            key=shader['folder'];row=results.get(key,{})
-            if observed:
-                if compatibility or not allow_sparse or row.get('status')!='OBSERVED_ONLY_CANDIDATE':return False
-            elif not (experimental_modern and allow_sparse and row.get('experimentalModern') and row.get('status')=='INFERRED_STAGE_CANDIDATE'):return False
-            f=existing(shader)[1].parent if existing(shader) else stage/Path(key).name
-            source=f/'Recovered.shader';plan_path=f/'ValidationPlan.json'
-            if not source.is_file() or not plan_path.is_file():return False
-            vp=json.loads(plan_path.read_text(encoding='utf-8'))
-            if vp.get('shader')!=row['shader'] or not vp.get('observedOnly' if observed else 'inferredStagePairing'):return False
-            if hashlib.sha256(source.read_bytes()).hexdigest()!=vp.get('sourceSha256'):return False
-            matches=[p for p in vp['passes'] if p.get('name','').upper()==pass_name.upper()]
-            if len(matches)!=1 or matches[0].get('pairing') or not matches[0].get('variants'):return False
-            if any(v.get('inferredPair') for v in matches[0]['variants']):return False
-            if vp.get('observedOnly') and not (f/'SparseCoverage.json').is_file():return False
-            selected=matches[0];coverage=f/'SparseCoverage.json'
-            gaps=[p for p in json.loads(coverage.read_text(encoding='utf-8'))['passes']
-                  if (p['subshader'],p['passIndex'])==(selected['subshader'],selected['passIndex'])] if coverage.exists() else []
-            if partial:
-                if not observed or len(gaps)!=1 or gaps[0]['observedCount']!=len(selected['variants']):return False
-                if '#error FACS unexpected keyword combination' not in source.read_text(encoding='utf-8'):return False
-            elif gaps:return False
-            name,passes=shader_declarations(source,passes=True)
-            return name==quote(row['shader'])[1:-1] and pass_name.upper() in passes
-        def build(s):
-            key=s['folder']
-            if key in results:return results[key]['status']=='DESKTOP_CANDIDATE'
-            need(key in by_key,'dependency analysis unavailable: '+s['name'])
-            s=by_key[key]
-            if existing(s):
-                row=checked_existing(s)
-                results[key]=row
-                return row['status']=='DESKTOP_CANDIDATE'
-            f=stage/Path(key).name;f.mkdir(exist_ok=True);item={'original':s['name'],'folder':f.name}
-            graph.active.add(key);failure_context={}
-            try:
-                plan_rows=[];sparse=[];native=[]
-                if experimental_modern:
-                    from modern_bindings import build as build_modern
-                    md=json.loads((root/key/'metadata.json').read_text(encoding='utf-8'))
-                    if any(prog.get('m_PlayerSubPrograms') for sub in md['m_ParsedForm']['m_SubShaders'] for pa in sub['m_Passes'] for prog in pa.values() if isinstance(prog,dict)):
-                        en=json.loads((root/key/'program_index.json').read_text(encoding='utf-8'))
-                        modern_rows[key]=build_modern(md,en,root,s['unity_version'],s['build_target'],probe_source=probe_source)
-                        item['experimentalModern']=True
-                partial_fallbacks=[]
-                exact_passes=[]
-                partial_passes=[]
-                partial_dependencies=[]
-                qualified=key in modern_rows and not compatibility and not probe_source and s['unity_version']=='2022.3.22f1'
-                def local(candidates):
-                    return local_targets(s,md.get('m_Dependencies',[]),candidates)
-                def resolve_reference(ref,kind):
-                    def accept(target):
-                        if build(target):
-                            return True
-                        if kind=='UsePass' and research_pass(target,ref.rsplit('/',1)[1],observed=True):
-                            exact_passes.append(ref)
-                            return True
-                        if qualified and allow_sparse and kind=='Dependency' and local([target]):
-                            # Follow a partial dependency only inside this verified export.
-                            # A stale previously published file cannot qualify here.
-                            row=results[target['folder']]
-                            if not existing(target) and row['status'] in ('OBSERVED_ONLY_CANDIDATE','INFERRED_STAGE_CANDIDATE'):
-                                partial_dependencies.append(ref)
-                                return True
-                        if qualified and allow_sparse and kind=='UsePass' and research_pass(target,ref.rsplit('/',1)[1],observed=True,partial=True):
-                            partial_passes.append(ref)
-                            return True
-                        if kind!='Fallback' or compatibility or not allow_sparse:
-                            return False
-                        row=results[target['folder']]
-                        if row['status']!='OBSERVED_ONLY_CANDIDATE':
-                            return False
-                        partial_fallbacks.append(ref)
-                        return True
-                    name=graph.resolve(key,ref,kind,accept,research_pass=research_pass if experimental_modern and allow_sparse else None,
-                                       local=local if qualified else None,modern=qualified,engine=qualified and allow_sparse)
-                    if kind=='Dependency':
-                        edge=graph.edges[key][-1]
-                        slot=failure_context.get('slot')
-                        if slot:edge['slot']=slot
-                        if ref in partial_dependencies:
-                            edge['source']='research_partial_dependency'
-                    if kind=='UsePass' and ref in partial_passes:
-                        graph.edges[key][-1]['source']='research_partial_usepass'
-                    if kind=='UsePass' and ref in exact_passes:
-                        graph.edges[key][-1]['source']='verified_complete_pass_of_observed_target'
-                    if kind=='Fallback' and ref in partial_fallbacks:
-                        graph.edges[key][-1]['source']='recovered_observed_only'
-                    return name
-                n,src=assemble(root,s,r,namespace,resolve_reference,plan_rows,allow_sparse,sparse,failure_context,True,native,sampler_calibration=calibration,export_name=names[key],qualified_shortcuts=not compatibility,modern_variants=modern_rows.get(key),probe_source=probe_source)
-                (f/'Recovered.shader').write_text(src,encoding='utf-8',newline='\n')
-                inferred=any('INFERRED_STAGE_PAIRING' in rec.get('model',[]) for rec in native)
-                dependency_research=any(e['source'].startswith('research_') for e in graph.edges[key])
-                research_plan={'experimentalModern':True,'runtimeQualification':'NOT_RUN','reconstructionModels':native} if key in modern_rows else {}
-                if any(v.get('modern_qualification')==PROBE_QUALIFICATION for v in modern_rows.get(key,[])):
-                    item['sourceVersionProbe']=True
-                    research_plan.update(sourceVersionProbe=True,sourceUnityVersion=s['unity_version'],sourceSemantics='UNVALIDATED')
-                if inferred:research_plan['inferredStagePairing']=True
-                if dependency_research:research_plan['researchDependencies']=[e for e in graph.edges[key] if e['source'].startswith('research_')]
-                if partial_fallbacks:
-                    research_plan.update(observedOnly=True,partialFallbacks=partial_fallbacks)
-                (f/'ValidationPlan.json').write_text(json.dumps({'version':1,'shader':n,'sourceSha256':hashlib.sha256(src.encode('utf-8')).hexdigest(),'passes':plan_rows,**({'observedOnly':True} if sparse else {}),**research_plan},indent=2,ensure_ascii=False),encoding='utf-8')
-                item.update(status='INFERRED_STAGE_CANDIDATE' if inferred else 'RESEARCH_DEPENDENCY_CANDIDATE' if dependency_research else 'OBSERVED_ONLY_CANDIDATE' if sparse or partial_fallbacks else 'DESKTOP_CANDIDATE',shader=n)
-                if inferred:item['inferredStagePairing']=True
-                if dependency_research:
-                    item['researchDependency']=True
-                    item['reason']='Experimental links: '+', '.join(e['original'] for e in research_plan['researchDependencies'])
-                if native:item['reconstructionModels']=native
-                if sparse:
-                    item['reason']='sparse keyword domain: missing combinations intentionally fail compilation; not eligible for automatic A/B' if inferred else 'sparse keyword domain: observed variants only; missing combinations intentionally fail compilation; not eligible for automatic A/B'
-                    if dependency_research:item['reason']+=' Experimental links: '+', '.join(e['original'] for e in research_plan['researchDependencies'])
-                    (f/'SparseCoverage.json').write_text(json.dumps({'scope':'Partial experimental shader; missing states are not reconstructed','passes':sparse},indent=2),encoding='utf-8')
-                if partial_fallbacks:
-                    item['partialFallbacks']=partial_fallbacks
-                    item['reason']=item.get('reason','')+' Partial Fallback: '+', '.join(partial_fallbacks)
-            except (Blocked,KeyError,ValueError,TypeError,IndexError,OSError) as ex:
-                item.update(status='BLOCKED',reason=str(ex))
-                diag={'folder':f.name,'original':s['name'],'reason':str(ex),**failure_context}
-                shas=([diag['sha256']] if 'sha256' in diag else diag.get('programs',[]))
-                if shas:diag['programEvidence']=[diagnostic_program(root,r,sha) for sha in dict.fromkeys(shas)]
-                diagnostics.append(diag)
-            finally:graph.active.remove(key)
-            if graph.edges[key]:item['dependencies']=graph.edges[key]
-            results[key]=item
-            return item['status']=='DESKTOP_CANDIDATE'
-        for index,s in enumerate(r['shaders']):
-            if os.getenv('SR_PROGRESS'):
-                print('SR_EXPORT',index+1,len(r['shaders']),flush=True)
-            if existing(s):
-                reused.append(existing(s)[0])
-                continue
-            build(s);item=results[s['folder']];f=stage/item['folder']
-            write_shader_metadata(root/s['folder'], f, item, r, diagnostics,modern_rows.get(s['folder']))
-            (f/'Recovery.json').write_text(json.dumps(item,indent=2,ensure_ascii=False),encoding='utf-8');items.append(item)
+        stage=tmp/target.name
+        stage.mkdir()
+        items=[]
+        reused=[]
+        settings=(root,stage,r,namespace,names,published,calibration,allow_sparse,
+                  compatibility,experimental_modern,probe_source)
+        pending={}
+        finish,diagnostics=_make_builder(*settings,pending=pending)
+        notify=export_progress(len(r['shaders'])) if os.getenv('SR_PROGRESS') else None
+        jobs=[s['folder'] for s in r['shaders'] if Path(s['folder']).name.casefold() not in published]
+        with worker_pool(min(workers,max(1,len(jobs))),_init_shader_worker,settings) as pool:
+            if pool:
+                for key in jobs:
+                    pending[key]=pool.submit(_shader_job,key)
+                    if notify:pending[key].add_done_callback(partial(notify,key))
+            for s in r['shaders']:
+                previous=published.get(Path(s['folder']).name.casefold())
+                if previous:
+                    reused.append(previous[0])
+                else:
+                    items.append(finish(s['folder']))
+                if notify:notify(s['folder'])
         version=json.loads((Path(__file__).resolve().parents[1] / 'package.json').read_bytes())['version']
         summary={'export_version':version,'observed_sparse_enabled':allow_sparse,'analysis_version':r.get('version'),'input':r['input'],'input_sha256':r['input_sha256'],'analysis':str(root),'selected':len(items),'excluded':len(r['excluded_shaders']),'statuses':dict(collections.Counter(i['status'] for i in items)),'shaders':items}
         if probe_source:summary.update(sourceVersionProbe=True,sourceSemantics='UNVALIDATED',runtimeQualification='NOT_RUN',stageOnly=True)
@@ -1498,6 +1568,7 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
 if __name__=='__main__':
     import argparse
     p=argparse.ArgumentParser(description=__doc__)
+    add_workers(p)
     p.add_argument('analysis')
     p.add_argument('project')
     p.add_argument('--probe-modern-source',action='store_true',help='Research only: test the 2022.3 patch-family source schema')
@@ -1507,4 +1578,4 @@ if __name__=='__main__':
     p.add_argument('--experimental-modern',action='store_true',help='Stage-only 2022.3.22f1 D3D11 parameter mapping research; never publishes to Assets')
     p.add_argument('--legacy-export',action='store_true',help='Use Assets/FACSRecoveredShaders and FACS/Recovered shader names')
     a=p.parse_args()
-    export_report(a.analysis,a.project,a.observed_sparse,output_parent=a.stage_export,compatibility=a.legacy_export,experimental_modern=a.experimental_modern,modern=a.modern,probe_source=a.probe_modern_source)
+    export_report(a.analysis,a.project,a.observed_sparse,output_parent=a.stage_export,compatibility=a.legacy_export,experimental_modern=a.experimental_modern,modern=a.modern,probe_source=a.probe_modern_source,workers=a.workers)

@@ -2,6 +2,8 @@
 """ShaderReforge. From bytecode to source."""
 import argparse, collections, hashlib, json, re, subprocess, sys, tempfile
 from pathlib import Path
+from concurrent.futures.process import BrokenProcessPool
+from parallel_jobs import add_workers, worker_pool
 from unity_reader import NameFilteredShader, native_objects, unitypy_objects, SchemaRegistry
 from dxbc import analyze
 from modern_bindings import qualified_slots
@@ -121,7 +123,36 @@ def compile_candidate(fxc, path, profile, timeout):
         compiled_path=path.with_suffix('.recompiled.dxbc');compiled_path.write_bytes(binary)
         return {'status':'COMPILED','retry_without_optimization':retry,'profile':ir.get('profile'),'signature_match':signature_map(ir)==signature_map(orig),'byte_identical':sha(binary)==sha(path.with_name(path.name.split('.')[0]+'.dxbc').read_bytes()),'compiled_file':compiled_path.name}
 
+def _decode_program(path,data,save_ir):
+    # The coordinator reserves each digest once before any other task can use it.
+    path.write_bytes(data)
+    info={}
+    try:
+        ir=analyze(data)
+        info.update(profile=ir.get('profile'),instruction_count=ir['instruction_count'],
+                    opcode_histogram=ir['opcode_histogram'],ir_status='PARSED')
+        if save_ir:write_json(path.with_suffix('.ir.json'),ir,pretty=False)
+        try:
+            candidate=lift(ir)
+            hlsl=path.with_suffix('.native.hlsl')
+            hlsl.write_text(candidate,encoding='utf-8')
+            info.update(hlsl_status='NATIVE_CANDIDATE_UNVALIDATED',hlsl_file='programs/'+hlsl.name)
+        except Unsupported as ex:
+            info.update(hlsl_status='NATIVE_UNSUPPORTED',native_reason=str(ex))
+    except Exception as ex:
+        info.update(ir_status='ERROR',ir_error=str(ex))
+    return info
+
+
 def run(args):
+    # External backends use an ordered attempt limit and their own subprocesses.
+    workers=1 if args.decompiler or args.fxc else getattr(args,'workers',1)
+    with worker_pool(workers) as pool:
+        return _run(args,pool,workers)
+
+
+def _run(args,pool,workers):
+    pending=collections.deque()
     src=Path(args.bundle).resolve();out=Path(args.output).resolve()
     if not src.is_file():raise ValueError('input file not found')
     if out.exists() and (not out.is_dir() or any(out.iterdir())):raise ValueError('choose a new or empty output directory (no overwrite)')
@@ -226,17 +257,17 @@ def run(args):
                     if data and fmt=='DXBC':
                         digest=sha(data);entry['sha256']=digest
                         if digest not in by_hash:
-                            suffix={'DXBC':'.dxbc','DXIL':'.dxil','GLSL':'.glsl','SPIRV':'.spv','UNKNOWN':'.bin'}[fmt]
-                            path=programdir/(digest+suffix);path.write_bytes(data);info={'format':fmt,'bytes':len(data),'file':path.relative_to(out).as_posix(),'hlsl_status':'NOT_APPLICABLE' if fmt!='DXBC' else 'NOT_REQUESTED'};by_hash[digest]=info
-                            if fmt in ('DXBC','DXIL'):
-                                try:
-                                    ir=analyze(data);info['profile']=ir.get('profile');info['instruction_count']=ir['instruction_count'];info['opcode_histogram']=ir['opcode_histogram'];info['ir_status']='PARSED';
-                                    if args.ir:write_json(path.with_suffix('.ir.json'),ir,pretty=False)
-                                    if fmt=='DXBC':
-                                        try:
-                                            candidate=lift(ir);hlsl=path.with_suffix('.native.hlsl');hlsl.write_text(candidate,encoding='utf-8');info['hlsl_status']='NATIVE_CANDIDATE_UNVALIDATED';info['hlsl_file']=hlsl.relative_to(out).as_posix()
-                                        except Unsupported as ex:info['hlsl_status']='NATIVE_UNSUPPORTED';info['native_reason']=str(ex)
-                                except Exception as ex:info['ir_status']='ERROR';info['ir_error']=str(ex)
+                            path=programdir/(digest+'.dxbc')
+                            info={'format':fmt,'bytes':len(data),'file':path.relative_to(out).as_posix(),'hlsl_status':'NOT_REQUESTED'}
+                            if pool is not None:
+                                if len(pending)>=workers*2:
+                                    target,job=pending[0]
+                                    target.update(job.result())
+                                    pending.popleft()
+                                pending.append((info,pool.submit(_decode_program,path,data,args.ir)))
+                            else:
+                                info.update(_decode_program(path,data,args.ir))
+                            by_hash[digest]=info
                             if fmt=='DXBC' and args.decompiler and (args.external_all or info['hlsl_status']!='NATIVE_CANDIDATE_UNVALIDATED'):
                                 if args.max_decompile is not None and decomp_attempts>=args.max_decompile:info['hlsl_status']='SKIPPED_LIMIT'
                                 else:
@@ -256,10 +287,16 @@ def run(args):
                     elif data:
                         entry['unsupported_payload_sha256']=sha(data)
                         errors.append({'blob_index':i,'platform':p,'error':f'Unsupported payload format {fmt} in compiler slot {p}'})
+                except BrokenProcessPool:raise
                 except Exception as ex:
                     entry['format']='ERROR';entry['error']=str(ex);errors.append({'blob_index':i,'platform':p,'error':str(ex)})
                 entries.append(entry)
+        except BrokenProcessPool:raise
         except Exception as ex:errors.append({'error':str(ex)})
+        # Modern binding validation reads the DXBC files produced above.
+        while pending:
+            target,job=pending.popleft()
+            target.update(job.result())
         vv=variants(obj,entries)
         probe_source=getattr(args,'probe_modern_source',False)
         if modern and (unity=='2022.3.22f1' or probe_source) and is_windows_target(platform) and qualified_slots(obj.get('platforms'),unity):
@@ -298,6 +335,7 @@ def run(args):
 
 def main(argv=None):
     p=argparse.ArgumentParser(prog='shaderreforge',description=__doc__)
+    add_workers(p)
     p.add_argument('--version',action='version',version=f'ShaderReforge {VERSION}')
     p.add_argument('bundle')
     p.add_argument('-o','--output',required=True)
@@ -338,7 +376,7 @@ def main(argv=None):
         rc=run(a)
         if a.export_project and any((Path(a.output)/'shaders').iterdir()):
             from project_export import export_report
-            export_report(a.output,a.export_project,a.observed_sparse,compatibility=a.legacy_export,modern=a.modern)
+            export_report(a.output,a.export_project,a.observed_sparse,compatibility=a.legacy_export,modern=a.modern,workers=a.workers)
         return rc
     except Exception as ex:print('ERROR: '+str(ex),file=sys.stderr);return 2
 if __name__=='__main__':sys.exit(main())
