@@ -1,0 +1,9 @@
+[package]
+name = "shaderreforge_native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "OSL-3.0"
+
+[lib]
+crate-type = ["cdylib"]

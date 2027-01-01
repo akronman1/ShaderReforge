@@ -54,8 +54,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/asset_browser.py",
-      "sha256": "f28351474511866f0e5f26e678bc81d339d2c4b8d152b21cc72b351af85c29c4",
-      "size": 18025
+      "sha256": "aae410df41eb3e8adfa91fdb4fb438ef66179ba2b1c6b7a134c5dc6417adafd6",
+      "size": 18032
     },
     {
       "path": "Assets/ShaderReforge/Core/asset_browser.py.meta",
@@ -289,8 +289,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/unity_reader.py",
-      "sha256": "c9e9555a3dc702ab9eea9394c3b9f532fd2c275cb36ca36fe563a145df6da316",
-      "size": 31314
+      "sha256": "241b92aa748104bd195bdeca6d4665d24fb49b1fef570bcb01d32329de348871",
+      "size": 34621
     },
     {
       "path": "Assets/ShaderReforge/Core/unity_reader.py.meta",

@@ -47,7 +47,37 @@ class Reader:
         if not 0 <= n <= limit: raise ValueError(f'array length out of range: {n}')
         return n
 
-def decompress_lz4_block(data, size):
+def _load_native():
+    path=os.environ.get('SHADERREFORGE_NATIVE')
+    if not path or os.name!='nt' or not Path(path).is_absolute():
+        return None
+    import ctypes as c
+    if c.sizeof(c.c_void_p)!=8:return None
+    try:
+        lib=c.CDLL(path)
+        lib.sr_lz4_v1.argtypes=[c.c_char_p,c.c_size_t,c.c_void_p,c.c_size_t]
+        lib.sr_lz4_v1.restype=c.c_int
+        lib.sr_skip_v1.argtypes=[c.c_char_p,c.c_size_t,c.c_void_p,c.c_size_t,c.c_size_t,c.c_uint32]
+        lib.sr_skip_v1.restype=c.c_uint64
+        return lib
+    except (OSError,AttributeError):
+        return None
+
+
+_NATIVE=_load_native()
+
+
+def decompress_lz4_block(data,size):
+    if _NATIVE and isinstance(data,bytes) and 0<size<=64*1024**2:
+        import ctypes
+        out=ctypes.create_string_buffer(size)
+        if _NATIVE.sr_lz4_v1(data,len(data),out,size):
+            return out.raw
+        del out
+    return _python_lz4(data,size)
+
+
+def _python_lz4(data, size):
     """Raw LZ4 block decoder (no frame header or external dictionary).
     Bounded by declared uncompressed size; forward overlapping match copies.
     """
@@ -316,7 +346,75 @@ def value(r,node,budget=None,depth=0):
     if flag&0x4000:r.align()
     return val
 
+# Compile a type subtree once per schema. Keeping the original node alongside
+# the plan prevents reuse of an id after the reader releases the type tree.
+_plans={}
+
+
+def _skip_plan(root):
+    import ctypes
+    cached=_plans.get(id(root))
+    if cached:return cached[1]
+    words=[]
+    def emit(node):
+        kind,_,size,flags,children=node
+        begin=len(words)
+        words.extend([0,0,0,0])
+        if kind in ('string','TypelessData'):
+            op,arg=1,0
+            flags|=0x4000
+        elif kind in PRIMITIVES:
+            op,arg=0,struct.calcsize(PRIMITIVES[kind])
+        elif kind=='Array' or (children and children[0][0]=='Array'):
+            array=node if kind=='Array' else children[0]
+            elem=array[4][1]
+            flags|=array[3]
+            packed=elem[0] in ('UInt8','char')
+            if elem[0] in PRIMITIVES and not elem[3]&0x4000:
+                op,arg=2,(struct.calcsize(PRIMITIVES[elem[0]])<<1)|int(packed)
+            else:
+                op,arg=3,MAX_BLOCK if packed else 2_000_000
+                emit(elem)
+        elif children:
+            op,arg=4,0
+            for child in children:emit(child)
+        elif size>=0:
+            op,arg=0,size
+        else:
+            raise ValueError('unknown variable type')
+        words[begin:begin+4]=[op,arg,len(words)//4,flags&0x4000]
+    emit(root)
+    plan=(ctypes.c_uint32*len(words))(*words)
+    if len(_plans)>=256:_plans.clear()
+    _plans[id(root)]=(root,plan)
+    return plan
+
+
+def metadata_reader(data,offset,size,endian):
+    # A contiguous snapshot avoids crossing the Python boundary per field.
+    span=Span(data,offset,size)
+    if _NATIVE and endian=='<' and size<=64*1024**2:
+        return Reader(span[:],endian)
+    return Reader(span,endian)
+
+
 def skip_value(r,node,budget):
+    if (_NATIVE and r.endian=='<' and isinstance(r.data,bytes) and node[4]
+            and node[0] not in ('string','TypelessData') and 0<budget[0]<=MAX_SHADER_NAME_SCAN):
+        try:
+            plan=_skip_plan(node)
+        except (IndexError,ValueError):
+            pass
+        else:
+            result=_NATIVE.sr_skip_v1(r.data,len(r.data),plan,len(plan)//4,r.pos,budget[0])
+            if result:
+                r.pos=result&0xffffffff
+                budget[0]=result>>32
+                return
+    _python_skip(r,node,budget)
+
+
+def _python_skip(r,node,budget):
     budget[0]-=1
     if budget[0]<0:raise ValueError('object name scan limit')
     t,_,sz,flag,ch=node
@@ -442,7 +540,7 @@ class SerializedFile:
     def name(self,pid,*,extended=False):
         offset,size,cl,tr=self.objects[pid]
         if tr is None:return ''
-        rr=Reader(Span(self.data,offset,size),self.endian)
+        rr=metadata_reader(self.data,offset,size,self.endian) if cl==48 else Reader(Span(self.data,offset,size),self.endian)
         if extended and cl==48:
             return object_name(rr,tr,cl,max_steps=min(MAX_SHADER_NAME_SCAN,max(100000,size)),strict=True)
         return object_name(rr,tr,cl)

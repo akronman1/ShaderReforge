@@ -215,12 +215,12 @@ def attach_report(body, path, source, project):
 
 def shader_metadata(index,pid):
     """Skip bindings and bytecode, including large Unity 2019 parameter arrays."""
-    from unity_reader import (Reader,Span,DecodeBudget,MAX_BLOCK,MAX_VALUE_DEPTH,
+    from unity_reader import (metadata_reader,DecodeBudget,MAX_BLOCK,MAX_VALUE_DEPTH,
                               MAX_SHADER_NAME_SCAN,skip_value,value)
     offset,size,cl,tree=index.objects[pid]
     if cl!=48:return index.read(pid)
     if tree is None or size>MAX_BLOCK:raise ValueError('shader metadata unavailable')
-    reader=Reader(Span(index.data,offset,size),index.endian)
+    reader=metadata_reader(index.data,offset,size,index.endian)
     budget=DecodeBudget()
     steps=[MAX_SHADER_NAME_SCAN]
     fields={'m_ParsedForm','m_SubShaders','m_Passes','progVertex','progFragment','progGeometry',

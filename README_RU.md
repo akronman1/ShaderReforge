@@ -1,5 +1,7 @@
 # ShaderReforge
 
+[Экспериментальное ускорение на Rust для Windows x64](docs/RUST_RU.md)
+
 Инструмент Unity Editor для восстановления HLSL и ShaderLab из скомпилированных DXBC-шейдеров.
 
 **Версия:** 0.8.0<br>
