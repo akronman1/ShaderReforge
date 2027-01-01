@@ -4,6 +4,7 @@ mod hlsl;
 mod lift2;
 mod lzma;
 mod transform;
+mod unity_reader;
 mod variants;
 use std::slice;
 

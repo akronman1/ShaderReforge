@@ -178,6 +178,81 @@ def spool_lzma(data, offset, compressed_size, size, file):
     file.flush()
     return DiskBlock(file, size)
 
+
+_UNITY = getattr(_NATIVE, 'sr_unity_v1', None)
+if _UNITY:
+    import ctypes as _ct
+    _SEND = _ct.CFUNCTYPE(_ct.c_int, _ct.c_void_p, _ct.c_size_t)
+    _UNITY.argtypes = [_ct.c_uint32, _ct.c_char_p, _ct.c_size_t,
+                       _ct.c_char_p, _ct.c_size_t, _SEND]
+    _UNITY.restype = _ct.c_int
+
+
+def _unity_packet(op, data, args):
+    packet = None
+    errors = []
+
+    @_SEND
+    def receive(ptr, size):
+        nonlocal packet
+        try:
+            if size > 64*1024**2:
+                return 0
+            packet = _ct.string_at(ptr, size)
+            return 1
+        except BaseException as exc:
+            errors.append(exc)
+            return 0
+
+    ok = _UNITY(op, data, len(data), args, len(args), receive)
+    if errors:
+        raise errors[0]
+    return Reader(packet, '<') if ok and packet is not None else None
+
+
+def _packet_text(r):
+    return r.take(r.u32()).decode('utf-8', 'replace')
+
+
+def _packet_rows(r, fmt):
+    row = struct.Struct('<' + fmt)
+    size = r.u32() * row.size
+    start = r.pos
+    r.skip(size)
+    return row.iter_unpack(memoryview(r.data)[start:r.pos])
+
+
+def _directory(data, start, end, limit):
+    if (_UNITY and MAX_BYTES == 2*1024**3 and MAX_BLOCK == 256*1024**2
+            and isinstance(limit, int) and 0 <= limit <= MAX_BYTES):
+        packet = _unity_packet(1, data, struct.pack('<QQQ', start, end, limit))
+        if packet:
+            blocks, compressed, starts = [], [], [0]
+            for u, c, mode, pos, expanded in _packet_rows(packet, 'IIHQQ'):
+                blocks.append((u, c, mode))
+                compressed.append(pos)
+                starts.append(expanded)
+            nodes = [(packet.read('Q'), packet.read('Q'), packet.u32(), _packet_text(packet))
+                     for _ in range(packet.u32())]
+            return blocks, nodes, compressed, starts
+
+    m = Reader(data)
+    m.take(16)
+    blocks = [(m.u32(), m.u32(), m.read('H')) for _ in range(m.count(100000))]
+    nodes = [(m.read('q'), m.read('q'), m.u32(), m.cstring()) for _ in range(m.count(50000))]
+    starts, compressed, pos = [0], [], start
+    for u, c, mode in blocks:
+        cap = MAX_BYTES if mode & 63 == 1 else MAX_BLOCK
+        if not 0 < u <= cap or not 0 < c <= cap or pos+c > end:
+            raise ValueError('invalid block extent')
+        compressed.append(pos)
+        pos += c
+        starts.append(starts[-1]+u)
+    if starts[-1] > limit:
+        raise ValueError('bundle expanded size limit')
+    return blocks, nodes, compressed, starts
+
+
 @contextmanager
 def bundle_index(path, diagnostics=False, memory_limit=MAX_BYTES):
     """Memory map compressed input, decompress only blocks intersecting requested ranges."""
@@ -194,17 +269,12 @@ def bundle_index(path, diagnostics=False, memory_limit=MAX_BYTES):
         if not 0<cs<=min(32*1024**2,size-r.pos) or not 0<us<=32*1024**2:
             raise ValueError('invalid bundle metadata extent')
         info=data[-cs:] if flags&0x80 else r.take(cs)
-        m=Reader(decompress(info,us,flags&63));m.take(16)
-        blocks=[(m.u32(),m.u32(),m.read('H')) for _ in range(m.count(100000))]
-        nodes=[(m.read('q'),m.read('q'),m.u32(),m.cstring()) for _ in range(m.count(50000))]
-        if flags&0x200:r.align(16)
-        starts=[0];compressed=[];pos=r.pos
-        for u,c,mode in blocks:
-            # Only large LZMA blocks use disk-backed expansion; other codecs keep the original caps.
-            limit=MAX_BYTES if mode&63==1 else MAX_BLOCK
-            if not 0<u<=limit or not 0<c<=limit or pos+c>size-(cs if flags&0x80 else 0):raise ValueError('invalid block extent')
-            compressed.append(pos);pos+=c;starts.append(starts[-1]+u)
-        if starts[-1]>memory_limit:raise ValueError('bundle expanded size limit')
+        directory = decompress(info, us, flags & 63)
+        if flags & 0x200:
+            r.align(16)
+        blocks, nodes, compressed, starts = _directory(
+            directory, r.pos, size-(cs if flags & 0x80 else 0), memory_limit)
+        del directory
         visited=set();decoded=0;spooled={}
         @lru_cache(maxsize=2)
         def block(i):
@@ -306,6 +376,101 @@ def tree(r, version=17, budget=None):
         if lev!=stack[-1][0]+1 or lev>128:raise ValueError('invalid type tree depth')
         node=(st(t),st(name),sz,flag,[]);stack[-1][1].append(node);stack.append((lev,node[4]))
     return root[0] if root else None
+
+
+# Separate from the skip plan: full reads also need names, signed types,
+# packed byte arrays and the special SerializedProperty integer default.
+_value_plans = {}
+
+
+def _value_plan(root):
+    cached = _value_plans.get(id(root))
+    if cached:
+        return cached[1]
+    plan = bytearray()
+    count = 0
+
+    def emit(node, property_default=False):
+        nonlocal count
+        kind, name, size, flags, children = node
+        nested = ()
+        if kind in ('string', 'TypelessData'):
+            op = 's' if kind == 'string' else 'p'
+            flags |= 0x4000
+        elif kind in PRIMITIVES:
+            op = PRIMITIVES[kind]
+        elif kind == 'Array' or (children and children[0][0] == 'Array'):
+            array = node if kind == 'Array' else children[0]
+            elem = array[4][1]
+            flags |= array[3]
+            if elem[0] in ('UInt8', 'char') and not elem[3] & 0x4000:
+                op = 'p'
+            else:
+                op, nested = 'a', (elem,)
+        elif children:
+            op, nested = 'o', children
+        elif size >= 0:
+            op = 'x'
+        else:
+            raise ValueError('unknown variable type')
+        bits = int(bool(flags & 0x4000))
+        if name == 'm_Type':
+            if op in ('d', 'f'):
+                raise ValueError('non-integral property type')
+            bits |= 2
+        if property_default and kind == 'float' and name == 'm_DefValue[0]':
+            bits |= 4
+        key = json.dumps(name, ensure_ascii=True).encode('ascii')
+        start = len(plan)
+        count += 1
+        plan.extend(struct.pack('<BBiII', ord(op), bits, size, 0, len(key)))
+        plan.extend(key)
+        if len(plan) > 8*1024**2-1 or count > MAX_TREE_NODES:
+            raise ValueError('native plan limit')
+        has_texture = op == 'o' and any(c[1] == 'm_DefTexture' for c in nested)
+        for child in nested:
+            emit(child, has_texture)
+        struct.pack_into('<I', plan, start+6, count)
+
+    emit(root)
+    result = bytes(plan)
+    if len(_value_plans) >= 8:
+        _value_plans.clear()
+    _value_plans[id(root)] = (root, result)
+    return result
+
+
+def _whole_value(reader, tree):
+    """Accelerate only exact whole-object reads. Name probes remain selective."""
+    size = len(reader.data)
+    if (_UNITY and reader.endian in ('<', '>') and size <= 64*1024**2
+            and MAX_VALUE_DEPTH == 96 and MAX_BLOCK == 256*1024**2):
+        try:
+            plan = _value_plan(tree)
+        except (IndexError, ValueError, struct.error, RecursionError):
+            plan = None
+        if plan:
+            data = reader.data[:]
+            packet = _unity_packet(3, data, bytes([reader.endian == '>']) + plan)
+            if packet:
+                end = packet.u32()
+                # Only bare NaN tokens refer to slices. Strings (including
+                # literal "NaN") never enter the JSON stream as raw input.
+                refs = struct.iter_unpack('<BII', memoryview(packet.data)[end:])
+
+                def resolve(_):
+                    kind, start, length = next(refs)
+                    if kind in (ord('f'), ord('d')):
+                        return struct.unpack_from(reader.endian+chr(kind), data, start)[0]
+                    raw = data[start:start+length]
+                    return raw.decode('utf-8', 'replace') if kind == ord('s') else raw
+
+                result = json.loads(packet.data[4:end], parse_constant=resolve)
+                reader.pos = size
+                return result
+            del data
+    return value(reader, tree)
+
 
 def value(r,node,budget=None,depth=0):
     if budget is None:budget=DecodeBudget()
@@ -502,6 +667,27 @@ class SchemaRegistry:
             k=tuple(conflict);obj.conflicts.add(k);obj.rows.pop(k,None)
         return obj
 
+
+def _packet_tree(r):
+    rows = _packet_rows(r, 'BIIii')
+    local = [_packet_text(r) for _ in range(r.u32())]
+
+    def text(index):
+        if index & 0x80000000:
+            key = index & 0x7fffffff
+            return COMMON.get(key, 'common_'+str(key))
+        return local[index]
+
+    root = []
+    stack = [root]
+    for level, kind, name, size, flags in rows:
+        node = (text(kind), text(name), size, flags, [])
+        stack[level].append(node)
+        del stack[level+1:]
+        stack.append(node[4])
+    return root[0] if root else None
+
+
 class SerializedFile:
     def __init__(self,d,schemas=None):
         r=Reader(d[:20]); ms,sz,version,offset=[r.u32() for _ in range(4)]; e=r.read('B');r.take(3)
@@ -512,23 +698,26 @@ class SerializedFile:
         if (sz!=len(d) or not header_size<=offset<=sz or e not in (0,1)
                 or not 0<ms<=MAX_METADATA or offset-header_size>MAX_METADATA):
             raise ValueError('invalid serialized header')
-        r=Reader(Span(d,0,offset));r.pos=header_size
-        r.endian='<' if e==0 else '>'; unity=r.cstring(); platform=r.i32(); has_tree=r.read('B');types=[]
-        self.data,self.endian,self.offset=d,r.endian,offset
-        self.version,self.unity,self.platform,self.has_tree=version,unity,platform,bool(has_tree)
-        tree_budget=[MAX_TREE_NODES,32*1024**2]
-        self.embedded_schemas=[];self.borrowed_schema_types=set()
+        self.data, self.offset, self.version = d, offset, version
+        self.embedded_schemas = []
+        self.borrowed_schema_types = set()
+        if _UNITY and MAX_TREE_NODES == 200_000 and MAX_OBJECTS == 500_000:
+            packet = _unity_packet(2, bytes(d[:offset]), struct.pack('<Q', len(d)))
+            if packet:
+                self._index_packet(packet, schemas)
+                return
+        r = Reader(Span(d, 0, offset), '<' if e == 0 else '>')
+        r.pos = header_size
+        self.endian, self.unity, self.platform = r.endian, r.cstring(), r.i32()
+        self.has_tree = has_tree = bool(r.read('B'))
+        types = []
+        tree_budget = [MAX_TREE_NODES, 32*1024**2]
         for _ in range(r.count(100000)):
             cl=r.i32();stripped=r.read('B');script_index=r.read('h')
             if cl==114:r.take(16)
             digest=r.take(16).hex()
-            key=SchemaRegistry.key(version,unity,platform,r.endian,cl,stripped,script_index,digest)
-            tr=tree(r,version,tree_budget) if has_tree else None
-            if tr is not None and cl in (21,48,72):self.embedded_schemas.append((key,tr))
-            elif schemas is not None and cl in (21,48,72):
-                tr=schemas.get(key)
-                if tr is not None:self.borrowed_schema_types.add(len(types))
-            types.append((cl,tr))
+            tr = tree(r, version, tree_budget) if has_tree else None
+            self._add_type(types, schemas, cl, stripped, script_index, digest, tr)
             if has_tree and version>=21:r.skip(4*r.count(100000))
         self.objects={}
         for _ in range(r.count(MAX_OBJECTS)):
@@ -537,12 +726,38 @@ class SerializedFile:
             if o<0 or offset+o+s>len(d):raise ValueError('object outside file')
             self.objects[pid]=(offset+o,s,*types[ti])
 
+    def _index_packet(self, r, schemas):
+        self.endian = '<' if r.read('B') == 0 else '>'
+        self.unity = _packet_text(r)
+        self.platform = r.i32()
+        self.has_tree = bool(r.read('B'))
+        types = []
+        for _ in range(r.u32()):
+            cl, stripped, script = r.i32(), r.read('B'), r.read('h')
+            digest = r.take(16).hex()
+            tr = _packet_tree(r) if self.has_tree else None
+            self._add_type(types, schemas, cl, stripped, script, digest, tr)
+        self.objects = {pid: (offset, size, *types[index])
+                        for pid, offset, size, index in _packet_rows(r, 'qQII')}
+
+    def _add_type(self, types, schemas, cl, stripped, script, digest, tr):
+        if cl in (21, 48, 72):
+            key = SchemaRegistry.key(self.version, self.unity, self.platform, self.endian,
+                                     cl, stripped, script, digest)
+            if tr is not None:
+                self.embedded_schemas.append((key, tr))
+            elif schemas is not None:
+                tr = schemas.get(key)
+                if tr is not None:
+                    self.borrowed_schema_types.add(len(types))
+        types.append((cl, tr))
+
     def read(self,pid):
         offset,size,_,tr=self.objects[pid]
         if tr is None:raise ValueError('stripped type tree; exact embedded schema unavailable; use --schema-cache or explicit UnityPy fallback')
         if size>MAX_BLOCK:raise ValueError('object size outside native limit')
         rr=Reader(Span(self.data,offset,size),self.endian)
-        val=value(rr,tr)
+        val=_whole_value(rr,tr)
         if rr.pos!=size:raise ValueError(f'type tree consumed {rr.pos}/{size} bytes')
         return val
 
@@ -705,7 +920,7 @@ def unitypy_value(obj, *, name_only=False):
     tree=convert(obj._get_typetree_node())
     reader=Reader(Span(data,start,size),obj.reader.endian)
     if name_only:return object_name(reader,tree,int(obj.type.value))
-    result=value(reader,tree)
+    result=_whole_value(reader,tree)
     if reader.pos!=size:raise ValueError(f'UnityPy schema consumed {reader.pos}/{size} bytes')
     return result
 

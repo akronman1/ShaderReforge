@@ -311,8 +311,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/unity_reader.py",
-      "sha256": "9599154ee27a7fb9c32876fd1d4e2a9c1448b9a7fe0af22ae119b49ef2bc1583",
-      "size": 34995
+      "sha256": "bc4f1a16dcca40f67b517ed282d990099cc849d250acb65c49423e6e36b385e9",
+      "size": 42262
     },
     {
       "path": "Assets/ShaderReforge/Core/unity_reader.py.meta",
