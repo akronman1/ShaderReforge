@@ -41,6 +41,8 @@ pub unsafe extern "C" fn sr_transform_v1(
         3 => crate::variants::pairs(input, true),
         4 => crate::hlsl::stage(input),
         5 => crate::hlsl::selectors(input),
+        6 => crate::lift2::lift(input),
+        7 => crate::lift2::operand(input),
         _ => Err(()),
     });
     if let Ok(Ok(out)) = result {

@@ -1,6 +1,7 @@
 //! Optional Windows x64 hot paths. No file I/O or retained pointers.
 mod dxbc;
 mod hlsl;
+mod lift2;
 mod lzma;
 mod transform;
 mod variants;

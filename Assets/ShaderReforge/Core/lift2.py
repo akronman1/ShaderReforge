@@ -2,11 +2,100 @@
 Register storage is uint4: preserve bits across float/int/uint uses. Unsupported
 instructions or addressing modes fail closed. No Unity resource binding yet.
 """
+import struct
+import native_bridge
 from lift import Unsupported, require, mask, swizzle, sem, sig_mask, COMP
 from dxbc import full_precision_signature
 
 
-def operand(w, pos, depth=0):
+def _unpack_operand(data, start):
+    kind,count,mode,sel,modifier,nidx,nimm=struct.unpack_from('<7B',data,start)
+    start+=7
+    indices=[]
+    for _ in range(nidx):
+        base,relative=struct.unpack_from('<IB',data,start)
+        start+=5
+        if relative:
+            nested,start=_unpack_operand(data,start)
+            indices.append((base,nested))
+        else:
+            indices.append(base)
+    immediate=list(struct.unpack_from(f'<{nimm}I',data,start))
+    return dict(type=kind,indices=indices,count=count,mode=mode,sel=sel,
+                modifier=modifier,imm=immediate),start+nimm*4
+
+
+def operand(w,pos,depth=0):
+    """Standalone operand API for the exporters and the compute reader."""
+    if native_bridge._transform and 0<=depth<8 and 0<=pos<len(w) and len(w)-pos<=1024:
+        try:
+            packet=struct.pack(f'<{1+len(w)-pos}I',depth,*w[pos:])
+            data=native_bridge.transform(7,packet)
+            if data is not None:
+                consumed=struct.unpack_from('<I',data)[0]
+                value,end=_unpack_operand(data,4)
+                if end==len(data) and 0<consumed<=len(w)-pos:
+                    return value,pos+consumed
+        except (struct.error,TypeError):
+            pass
+    return _python_operand(w,pos,depth)
+
+
+def _lift_packet(ir,flags):
+    # All integers are little-endian u32. Strings have a byte length prefix.
+    # Preserve the existing hex tokens instead of parsing each with int().
+    profile=ir['profile']
+    signatures=ir['signatures']
+    inputs=full_precision_signature(signatures,'ISGN','ISG1')
+    outputs=full_precision_signature(signatures,'OSGN','OSG1','OSG5' if profile.startswith('gs_') else None)
+    if inputs is None or outputs is None:return None
+    packet=bytearray(struct.pack('<I',flags))
+
+    def text(value):
+        encoded=value.encode('ascii')
+        packet.extend(struct.pack('<I',len(encoded)))
+        packet.extend(encoded)
+
+    text(profile)
+    for rows in (inputs,outputs):
+        packet.extend(struct.pack('<I',len(rows)))
+        for sig in rows:
+            text(sig['semantic'])
+            packet.extend(struct.pack('<6I',sig['index'],sig['register'],sig['component_type'],
+                                      sig['mask'],sig.get('system_value',0),sig.get('stream',0)))
+    packet.extend(struct.pack('<I',len(ir['instructions'])))
+    for ins in ir['instructions']:
+        packet.extend(struct.pack('<I',ins['offset_dword']))
+        text(ins['name'])
+        tokens=ins['tokens']
+        raw=''.join(tokens)
+        if len(raw)!=8*len(tokens):return None
+        packet.extend(struct.pack('<I',len(tokens)))
+        packet.extend(raw.encode('ascii'))
+    return bytes(packet)
+
+
+def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False,
+         research_fp64=False, semantic_fields=True):
+    """Lift a complete stage in one DLL call, or use the reference lifter."""
+    if native_bridge._transform:
+        flags=sum(1<<i for i,enabled in enumerate((explicit_gs_init,system_only_gs,
+                  no_emit_gs,research_fp64,semantic_fields)) if enabled)
+        try:
+            packet=_lift_packet(ir,flags)
+        except (KeyError,ValueError,TypeError,AttributeError,struct.error):
+            packet=None
+        if packet is not None:
+            result=native_bridge.transform(6,packet)
+            if result is not None:
+                return result.decode('ascii')
+    # Older DLLs and unsupported input retain the original Unsupported reasons.
+    return _python_lift(ir,explicit_gs_init=explicit_gs_init,system_only_gs=system_only_gs,
+                        no_emit_gs=no_emit_gs,research_fp64=research_fp64,
+                        semantic_fields=semantic_fields)
+
+
+def _python_operand(w, pos, depth=0):
     require(depth<8 and pos<len(w),'truncated/deep operand')
     t=w[pos];pos+=1;count=t&3;mode=(t>>2)&3;typ=(t>>12)&255;dim=(t>>20)&3;mod=0
     if t>>31:
@@ -19,7 +108,7 @@ def operand(w, pos, depth=0):
         base=0;rel=None
         if rep in (0,3):
             require(pos<len(w),'truncated index');base=w[pos];pos+=1
-        if rep in (2,3):rel,pos=operand(w,pos,depth+1)
+        if rep in (2,3):rel,pos=_python_operand(w,pos,depth+1)
         idx.append(base if rel is None else (base,rel))
     imm=[]
     if typ in (4,5):
@@ -28,7 +117,7 @@ def operand(w, pos, depth=0):
     return dict(type=typ,indices=idx,count=count,mode=mode,sel=(t>>4)&255,modifier=mod,imm=imm),pos
 
 
-def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, research_fp64=False, semantic_fields=True):
+def _python_lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, research_fp64=False, semantic_fields=True):
     def field(i, sig):
         return f'sr_{sem(sig).lower()}_{i}' if semantic_fields else f"f{i}"
     require(ir.get('profile') in ('vs_4_0','vs_4_1','vs_5_0','ps_4_0','ps_4_1','ps_5_0','gs_4_0','gs_4_1','gs_5_0'),'unsupported profile')
@@ -136,7 +225,7 @@ def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, 
         return e
     def operands(w,n,pos=1):
         result=[]
-        for _ in range(n):o,pos=operand(w,pos);result.append(o)
+        for _ in range(n):o,pos=_python_operand(w,pos);result.append(o)
         require(pos==len(w),'unrecognized trailing instruction data');return result
     def store(dst,e,ty='uint',sat=False,projected=False):
         if dst['type']==13:return
@@ -185,11 +274,11 @@ def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, 
             elif geometry and op=='dcl_max_output_vertex_count':
                 require(len(w)==2 and not controls and gs_max is None and 0<w[1]<=1024,'invalid geometry max vertex count');gs_max=w[1]
             elif geometry and op=='op_143':
-                o,p=operand(w,1);require(p==len(w) and not controls and o['type']==16 and o['indices']==[0] and o['count']==0 and not gs_stream,'unsupported geometry stream declaration');gs_stream=True
+                o,p=_python_operand(w,1);require(p==len(w) and not controls and o['type']==16 and o['indices']==[0] and o['count']==0 and not gs_stream,'unsupported geometry stream declaration');gs_stream=True
             elif geometry and op=='op_206':
                 require(len(w)==2 and not controls and ir['profile']=='gs_5_0' and gs_instances is None and 1<=w[1]<=32,'unsupported geometry invocation count');gs_instances=w[1]
             elif op in ('op_161','op_162'):
-                o,p=operand(w,1);idx=o['indices']
+                o,p=_python_operand(w,1);idx=o['indices']
                 require(ir['profile'].endswith('_5_0') and not controls and o['type']==7 and len(idx)==1 and isinstance(idx[0],int) and not o['modifier'] and idx[0] not in textures and idx[0] not in raw_buffers and idx[0] not in structured_buffers,'unsupported buffer declaration')
                 if op=='op_161':
                     require(p==len(w),'invalid raw buffer declaration');raw_buffers.add(idx[0])
@@ -199,19 +288,19 @@ def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, 
             elif op=='dcl_indexable_temp':
                 require(len(w)==4 and w[1]<4096 and 0<w[2]<=4096 and w[3]==4 and w[1] not in indexable and sum(indexable.values())+w[2]<=4096,'unsupported indexable temp declaration');indexable[w[1]]=w[2]
             elif op=='dcl_constant_buffer':
-                o,p=operand(w,1);idx=o['indices'];require(p==len(w) and o['type']==8 and len(idx)==2 and all(isinstance(x,int) for x in idx) and 0<idx[1]<=4096,'unsupported constant buffer');buffers[idx[0]]=idx[1]
+                o,p=_python_operand(w,1);idx=o['indices'];require(p==len(w) and o['type']==8 and len(idx)==2 and all(isinstance(x,int) for x in idx) and 0<idx[1]<=4096,'unsupported constant buffer');buffers[idx[0]]=idx[1]
             elif op=='dcl_resource':
-                o,p=operand(w,1);dim=(token>>11)&31
+                o,p=_python_operand(w,1);dim=(token>>11)&31
                 kinds={1:('Buffer',1),2:('Texture1D',1),3:('Texture2D',2),5:('Texture3D',3),6:('TextureCube',3),7:('Texture1DArray',2),8:('Texture2DArray',3)}
                 require(o['type']==7 and len(o['indices'])==1 and isinstance(o['indices'][0],int) and p+1==len(w) and dim in kinds and not (controls&~0xf800),'unsupported resource declaration')
                 ti=o['indices'][0];require(ti not in textures and ti not in raw_buffers and ti not in structured_buffers,'duplicate resource declaration')
                 rt=w[p];kind={0x1111:'float',0x2222:'float',0x3333:'int',0x4444:'uint',0x5555:'float'}.get(rt)
                 require(kind is not None,'unsupported resource return type');textures[ti]=kinds[dim];resource_types[ti]=kind;resource_codes[ti]=(dim,rt)
             elif op=='dcl_sampler':
-                o,p=operand(w,1);mode=(token>>11)&15;require(o['type']==6 and len(o['indices'])==1 and p==len(w) and mode in (0,1),'unsupported sampler');samplers[o['indices'][0]]=mode
+                o,p=_python_operand(w,1);mode=(token>>11)&15;require(o['type']==6 and len(o['indices'])==1 and p==len(w) and mode in (0,1),'unsupported sampler');samplers[o['indices'][0]]=mode
             elif op=='dcl_index_range':
                 # Preserve static access; record non-geometry input ranges for relative reads.
-                o,p=operand(w,1);idx=o['indices'];rr=inregs if o['type']==1 else outregs
+                o,p=_python_operand(w,1);idx=o['indices'];rr=inregs if o['type']==1 else outregs
                 require(not controls and o['type'] in (1,2) and not o['modifier'] and p+1==len(w) and o['count']==2 and o['mode']==0 and 0<o['sel']<16 and 1<=w[p]<=128,'unsupported dcl_index_range')
                 require(len(idx)==(2 if geometry and o['type']==1 else 1) and all(isinstance(z,int) for z in idx) and all(j in rr for j in range(idx[-1],idx[-1]+w[p])),'unsupported index range registers')
                 require(not (geometry and o['type']==1) or gs_primitive is not None and idx[0]==gs_primitive[1],'unsupported geometry index range')
@@ -219,7 +308,7 @@ def lift(ir, *, explicit_gs_init=False, system_only_gs=False, no_emit_gs=False, 
                 if o['type']==1 and not geometry:
                     input_ranges.append((idx[0],w[p],o['sel']))
             elif op in ('dcl_input','dcl_input_siv','dcl_input_sgv','dcl_output','dcl_output_siv','dcl_output_sgv','dcl_input_ps','dcl_input_ps_siv','dcl_input_ps_sgv'):
-                o,p=operand(w,1)
+                o,p=_python_operand(w,1)
                 if geometry and op in ('dcl_input','dcl_input_siv','dcl_input_sgv'):
                     if o['type']==37:
                         require(ir['profile']=='gs_5_0' and op=='dcl_input' and not gs_instance_declared and not o['indices'] and o['count'] in (0,1) and not o['modifier'] and p==len(w),'invalid GS instance ID declaration');gs_instance_declared=True;continue
