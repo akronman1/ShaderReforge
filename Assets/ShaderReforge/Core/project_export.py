@@ -1467,8 +1467,8 @@ def _export_report(root,project,allow_sparse,output_parent,compatibility,experim
             build(s);item=results[s['folder']];f=stage/item['folder']
             write_shader_metadata(root/s['folder'], f, item, r, diagnostics,modern_rows.get(s['folder']))
             (f/'Recovery.json').write_text(json.dumps(item,indent=2,ensure_ascii=False),encoding='utf-8');items.append(item)
-        summary={'export_version':'0.7.0-preview','observed_sparse_enabled':allow_sparse,'analysis_version':r.get('version'),'input':r['input'],'input_sha256':r['input_sha256'],'analysis':str(root),'selected':len(items),'excluded':len(r['excluded_shaders']),'statuses':dict(collections.Counter(i['status'] for i in items)),'shaders':items}
-        if modern_rows:summary['export_version']='0.7.0-preview-public.27'
+        version=json.loads((Path(__file__).resolve().parents[1] / 'package.json').read_bytes())['version']
+        summary={'export_version':version,'observed_sparse_enabled':allow_sparse,'analysis_version':r.get('version'),'input':r['input'],'input_sha256':r['input_sha256'],'analysis':str(root),'selected':len(items),'excluded':len(r['excluded_shaders']),'statuses':dict(collections.Counter(i['status'] for i in items)),'shaders':items}
         if probe_source:summary.update(sourceVersionProbe=True,sourceSemantics='UNVALIDATED',runtimeQualification='NOT_RUN',stageOnly=True)
         if reused:summary['reused']=len(reused)
         if not items and target.exists():

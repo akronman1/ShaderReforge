@@ -555,7 +555,7 @@ namespace ShaderReforge.Editor
                 OpenReport();
             if (GUI.Button(new Rect(selector + 11, 3, 93, 21), T("Open report", "Открыть…"))) OpenReport();
             if (width > 550)
-                GUI.Label(new Rect(width - 201, 4, 167, 18), "public.27    Windows · D3D11", EditorStyles.miniLabel);
+                GUI.Label(new Rect(width - 201, 4, 167, 18), "0.8.0    Windows · D3D11", EditorStyles.miniLabel);
             if (GUI.Button(new Rect(width - 31, 3, 26, 21), new GUIContent("⋮", T("Overview and checks", "Сводка и проверки"))))
                 ResultsMenu();
 

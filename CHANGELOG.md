@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0
+
+- Switch from public.27 to semantic versioning. Use minor releases for new features and patch releases for fixes.
+- Use the Unity package version for CLI output, analysis and export reports, and release archives.
+
 ## 0.7.0-preview-public.27
 
 - Use a scrolling shader catalog with local search, filters, multi-selection and a side panel in the main editor window.

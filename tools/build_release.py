@@ -9,8 +9,6 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-RELEASE='0.7.0-preview-public.27'
-NAME='ShaderReforge_'+RELEASE
 PREFIX='Assets/ShaderReforge'
 GUID=re.compile(rb'(?m)^guid: ([0-9a-f]{32})\r?$')
 TEXT_FILES={'.meta','.md','.cs','.asmdef','.py','.json','.txt'}
@@ -43,7 +41,7 @@ def content(root):
 
 
 def manifest(assets,guids):
-    return {'product':'ShaderReforge','release':RELEASE,'unity':'2022.3.22f1','productRoot':PREFIX,
+    return {'product':'ShaderReforge','release':json.loads(assets[PREFIX+'/package.json'])['version'],'unity':'2022.3.22f1','productRoot':PREFIX,
             'editorAssembly':'ShaderReforge.Editor','cli':'shaderreforge','assetGuids':guids,
             'files':[{'path':path,**describe(data)} for path,data in sorted(assets.items())]}
 
@@ -88,9 +86,10 @@ def main():
     assert json.loads((root/'PACKAGE_MANIFEST.json').read_bytes())==base, 'Source manifest is stale'
     dist=a.dist.resolve()
     dist.mkdir(parents=True,exist_ok=True)
-    pack=dist/(NAME+'.unitypackage')
+    name='ShaderReforge_'+base['release']
+    pack=dist/(name+'.unitypackage')
     unity_package(pack,assets,guids)
-    source=dist/(NAME+'_Source.zip')
+    source=dist/(name+'_Source.zip')
     documents=[*root.glob('*.md'),*root.glob('docs/**/*.md'),*root.glob('docs/**/*.json')]
     extra=[*documents,root/'LICENSE',root/'.gitignore',root/'PACKAGE_MANIFEST.json',
            *root.glob('tests/*.py'),*root.glob('tools/*.py'),*root.glob('tools/*.cs'),*root.glob('tools/*.txt'),
