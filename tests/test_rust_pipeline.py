@@ -21,6 +21,37 @@ class RustPipeline(unittest.TestCase):
         self.assertTrue(nb._lzma)
         self.assertTrue(nb._transform)
 
+    def test_indexed_constants(self):
+        from test_public8_dev3 import fixture
+        plain, instanced = fixture()
+        layouts = export.paired_custom_layouts([plain, instanced])
+        def custom():
+            return export.stage_source('uint4 a = facs_b1[2]; uint4 b = facs_b1[(1u + (r0).x)];',
+                instanced,'Fixture',{}, {},set(),custom_layouts=layouts,custom_instancing={})
+        with patch.object(nb,'_transform',None):
+            reference = custom()
+        original = nb.transform
+        calls = []
+        def checked(op, data):
+            value = original(op,data)
+            if op==21:
+                self.assertIsNotNone(value)
+                calls.append(op)
+            return value
+        with patch.object(nb,'transform',checked):
+            self.assertEqual(custom(),reference)
+        self.assertEqual(calls,[21])
+        def read(base):
+            src = f'facs_b1[(0u + (r0).x)] + facs_b0[({base}u + (r1).x)] + facs_b1[7]'
+            return nb.constant_reads(src,{0:{},1:{}},(),(),(),(),
+                indexed=('VS',{0:[(2,5,'Colors',4)]},{0},{1:9},{}))
+        helper, source = read(2)
+        self.assertLess(helper.index('VSReadCB1'),helper.index('VSReadCB0'))
+        self.assertIn('min(index - 2u, 4u)',helper)
+        self.assertIn('VSReadCB0(2u + (r1).x)',source)
+        self.assertIn('unity_WorldToObjectArray)[3]',source)
+        self.assertIsNone(read(7))
+
     def test_keyword_partitions(self):
         names = ('A','B','C')
         states = [frozenset(k for i,k in enumerate(names) if row & (1<<i))

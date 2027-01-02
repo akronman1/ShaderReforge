@@ -12,7 +12,7 @@ from gpu_extract import extract_compute, save_payload, EXT
 from gpu_programs import D3D11_COMPILER_PLATFORM, SegmentBudget, classify, program_blobs, unpack_program
 from reconstruct import skeleton, keyword_names
 from lift import Unsupported
-from lift2 import lift, binary_stage
+from lift2 import lift, binary_stage, program_packet, program_result
 from native_bridge import _transform
 from selection import selection_reason
 from shader_selection import selection_closure
@@ -125,12 +125,15 @@ def compile_candidate(fxc, path, profile, timeout):
         compiled_path=path.with_suffix('.recompiled.dxbc');compiled_path.write_bytes(binary)
         return {'status':'COMPILED','retry_without_optimization':retry,'profile':ir.get('profile'),'signature_match':signature_map(ir)==signature_map(orig),'byte_identical':sha(binary)==sha(path.with_name(path.name.split('.')[0]+'.dxbc').read_bytes()),'compiled_file':compiled_path.name}
 
-def _decode_program(path,data,save_ir):
+def _decode_program(path,data,save_ir,packet=None):
     # The coordinator reserves each digest once before any other task can use it.
     path.write_bytes(data)
     info={}
     try:
-        ir = analyze(data, binary_stage=binary_stage) if _transform and not save_ir else analyze(data)
+        if packet is not None:
+            ir = program_result(packet)
+        else:
+            ir = analyze(data, binary_stage=binary_stage) if _transform and not save_ir else analyze(data)
         info.update(profile=ir.get('profile'),instruction_count=ir['instruction_count'],
                     opcode_histogram=ir['opcode_histogram'],ir_status='PARSED')
         if save_ir:write_json(path.with_suffix('.ir.json'),ir,pretty=False)
@@ -280,7 +283,11 @@ def _run(args,pool,workers):
                             if pool is not None:
                                 if len(pending)>=workers*2:
                                     collect_one()
-                                job = pool.submit(_decode_program, path, data, args.ir)
+                                if not args.ir and getattr(pool, 'native_programs', False):
+                                    job = pool.submit(_decode_program, path, data, False,
+                                                      packet=program_packet(data))
+                                else:
+                                    job = pool.submit(_decode_program, path, data, args.ir)
                                 pending[job] = info
                                 job.add_done_callback(completed.put)
                             else:

@@ -6,7 +6,7 @@ import struct
 from functools import lru_cache
 import native_bridge
 from lift import Unsupported, require, mask, swizzle, sem, sig_mask, COMP
-from dxbc import full_precision_signature
+from dxbc import full_precision_signature, OPCODES, STAGES
 
 
 def _unpack_operand(data, start):
@@ -91,12 +91,30 @@ def binary_stage(ir, stream, opcodes):
     result = native_bridge.transform(12, bytes(packet))
     if result is None:
         return None
+    return _stage_result(result, opcodes)
+
+
+def _stage_result(result, opcodes):
     end = 4 + 8 * struct.unpack_from('<I', result)[0]
     histogram = {}
     for op, count in struct.iter_unpack('<II', memoryview(result)[4:end]):
         name = opcodes[op] if op < len(opcodes) else f'op_{op}'
         histogram[name] = histogram.get(name, 0) + count
     return result[end:].decode('ascii'), histogram
+
+
+def program_packet(data, *, explicit_gs_init=False, research_fp64=False):
+    table = _opcode_packet(tuple(OPCODES))
+    flags = 16 | int(explicit_gs_init) | (int(research_fp64) << 3)
+    return struct.pack('<II', flags, len(table)) + table + data
+
+
+def program_result(packet):
+    version = struct.unpack_from('<I', packet, len(packet)-4)[0]
+    profile = f'{STAGES[version>>16]}_{(version>>4)&15}_{version&15}'
+    hlsl, histogram = _stage_result(packet[:-4], OPCODES)
+    return dict(profile=profile, hlsl=hlsl, opcode_histogram=histogram,
+                instruction_count=sum(histogram.values()))
 
 
 def _lift_packet(ir, flags):

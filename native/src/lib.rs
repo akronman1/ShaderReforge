@@ -6,6 +6,7 @@ mod lift2;
 mod lzma;
 mod modern_bindings;
 mod pool;
+mod program;
 mod project_export;
 mod transform;
 mod unity_reader;

@@ -55,6 +55,8 @@ pub unsafe extern "C" fn sr_transform_v1(
         17 => crate::modern_bindings::decode(input),
         18 => crate::modern_bindings::inventory(input),
         19 => crate::variants::groups(input),
+        20 => crate::program::program(input),
+        21 => crate::project_export::indexed_constants(input),
         _ => Err(()),
     });
     if let Ok(Ok(out)) = result {

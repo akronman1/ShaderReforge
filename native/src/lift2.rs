@@ -2081,26 +2081,51 @@ pub fn lift(bytes: &[u8]) -> ResultBytes {
 /// per instruction. Preserve opcode order by recording each first sighting.
 pub fn binary_stage(bytes: &[u8]) -> ResultBytes {
     let mut input = Input(bytes);
-    let mut state = State::parse(&mut input).ok_or(())?;
+    let state = State::parse(&mut input).ok_or(())?;
+    let names = opcode_names(&mut input)?;
+    emit_stage(state, names, input.0)
+}
+
+pub(crate) fn binary_parts(header: &[u8], table: &[u8], code: &[u8]) -> ResultBytes {
+    let mut h = Input(header);
+    let mut t = Input(table);
+    let state = State::parse(&mut h).ok_or(())?;
+    let names = opcode_names(&mut t)?;
+    if !h.0.is_empty() || !t.0.is_empty() {
+        return Err(());
+    }
+    emit_stage(state, names, code)
+}
+
+fn opcode_names<'a>(input: &mut Input<'a>) -> Result<Vec<&'a str>, ()> {
     let n = input.u32()?;
     if n > 2048 {
         return Err(());
     }
     let mut names = Vec::with_capacity(n);
     for _ in 0..n {
-        names.push(text(&mut input).ok_or(())?);
+        names.push(text(input).ok_or(())?);
     }
+    Ok(names)
+}
+
+fn emit_stage(mut state: State<'_>, names: Vec<&str>, code: &[u8]) -> ResultBytes {
     let mut counts = [0u32; 2048];
     let mut order = Vec::new();
     let mut words = Vec::new();
-    crate::dxbc::walk(input.0, |offset, opcode, raw| {
+    crate::dxbc::walk(code, |offset, opcode, raw| {
         state.offset = offset as u32;
         if counts[opcode] == 0 {
             order.push(opcode);
         }
         counts[opcode] += 1;
         words.clear();
-        words.extend(raw.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)));
+        words.extend(
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w)),
+        );
         let fallback;
         let name = match names.get(opcode) {
             Some(name) => *name,

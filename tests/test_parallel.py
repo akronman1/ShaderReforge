@@ -23,7 +23,8 @@ class ParallelTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv('SHADERREFORGE_NATIVE'), 'requires the Rust DLL')
     def test_rayon_binary_stage(self):
         from dxbc import analyze
-        from lift2 import binary_stage, lift
+        from lift2 import binary_stage, lift, program_packet, program_result
+        from native_bridge import transform
         # A minimal vertex stage with one output and a return instruction.
         output = struct.pack('<8I', 1, 8, 32, 0, 1, 3, 0, 15) + b'SV_Position\0'
         tokens = struct.pack('<3I', 0x10050, 3, 0x0100003e)
@@ -35,8 +36,27 @@ class ParallelTests(unittest.TestCase):
         data = b'DXBC' + bytes(16) + struct.pack('<6I', 1, 44+len(body), 3, *offsets) + body
         full = analyze(data)
         expected = lift(full)
+        packet = program_packet(data)
+        synchronous = transform(20, packet)
+        self.assertIsNotNone(synchronous)
+        self.assertEqual(program_result(synchronous)['hlsl'], expected)
+        overlapping = bytearray(data)
+        overlapping[36:40] = overlapping[32:36]
+        self.assertIsNone(transform(20, program_packet(bytes(overlapping))))
         with patch.dict(os.environ, SHADERREFORGE_PARALLEL='rust'):
             with worker_pool(3) as pool:
+                self.assertTrue(pool.native_programs)
+                tasks = [pool.submit(program_result, packet=packet) for _ in range(24)]
+                for task in tasks:
+                    self.assertEqual(task.result(timeout=10), program_result(synchronous))
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp)/'stage.dxbc'
+                    with patch('shader_decompiler.analyze', side_effect=AssertionError('fallback')):
+                        result = pool.submit(_decode_program, path, data, False, packet=packet).result(timeout=10)
+                    self.assertEqual(result['ir_status'], 'PARSED')
+                    self.assertEqual(path.with_suffix('.native.hlsl').read_text(encoding='utf8'), expected)
+                    failed = pool.submit(_decode_program, path, b'bad', False, packet=program_packet(b'bad'))
+                    self.assertEqual(failed.result(timeout=10)['ir_status'], 'ERROR')
                 tasks = [pool.submit(lambda: analyze(data, binary_stage=binary_stage)) for _ in range(12)]
                 for task in tasks:
                     summary = task.result(timeout=10)

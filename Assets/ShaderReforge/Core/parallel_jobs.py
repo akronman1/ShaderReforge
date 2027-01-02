@@ -27,10 +27,12 @@ class _RustPool:
         self._initializer = initializer
         self._args = initargs
         self._ready = [False] * count
-        open_pool, self._submit, self._close, callback = api
+        open_pool, self._submit, self._close, callback, self._program, complete = api
         # ctypes may attach a new Python thread state on each foreign call.
         # Keep a context per Rust slot instead of relying on threading.local.
         self._run = callback(self._execute)
+        self._complete = complete(self._execute)
+        self.native_programs = bool(self._program)
         self.handle = open_pool(count, self._run)
 
     def _invoke(self, slot, fn, args):
@@ -40,25 +42,32 @@ class _RustPool:
             self._ready[slot] = True
         return fn(*args)
 
-    def _execute(self, slot, job):
+    def _execute(self, slot, job, ptr=None, size=0):
         with self._lock:
             future, fn, args = self._jobs.pop(job)
         if not future.set_running_or_notify_cancel():
             return
         try:
+            if ptr:
+                from ctypes import string_at
+                args = (*args, string_at(ptr, size))
             result = self._contexts[slot].run(self._invoke, slot, fn, args)
         except BaseException as exc:
             future.set_exception(exc)
         else:
             future.set_result(result)
 
-    def submit(self, fn, *args):
+    def submit(self, fn, *args, packet=None):
         job = next(self._ids)
         future = Future()
         with self._lock:
             self._jobs[job] = future, fn, args
         # CDLL releases the GIL during backpressure. Do not hold _lock here.
-        if not self._submit(self.handle, job):
+        if packet is not None and self._program:
+            accepted = self._program(self.handle, job, packet, len(packet), self._complete)
+        else:
+            accepted = self._submit(self.handle, job)
+        if not accepted:
             with self._lock:
                 self._jobs.pop(job)
             raise RuntimeError('Rust worker queue closed')
@@ -74,6 +83,7 @@ class _RustPool:
             self._close(self.handle)
             self.handle = None
             self._run = None
+            self._complete = None
             self._contexts.clear()
 
 
@@ -95,7 +105,12 @@ def _rust_api():
     submit.restype = c.c_int
     close.argtypes = [c.c_void_p]
     close.restype = None
-    return start, submit, close, callback
+    complete = c.CFUNCTYPE(None, c.c_uint32, c.c_uint64, c.c_void_p, c.c_size_t)
+    program = getattr(_NATIVE, 'sr_pool_program_v1', None)
+    if program:
+        program.argtypes = [c.c_void_p, c.c_uint64, c.c_char_p, c.c_size_t, complete]
+        program.restype = c.c_int
+    return start, submit, close, callback, program, complete
 
 
 @contextmanager

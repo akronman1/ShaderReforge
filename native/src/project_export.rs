@@ -168,8 +168,22 @@ fn instance(kind: usize, j: usize) -> Result<String, ()> {
         _ => Err(()),
     }
 }
+#[path = "registers.rs"]
+mod registers;
+
 pub fn constants(bytes: &[u8]) -> ResultBytes {
+    rewrite_constants(bytes, false)
+}
+pub fn indexed_constants(bytes: &[u8]) -> ResultBytes {
+    rewrite_constants(bytes, true)
+}
+fn rewrite_constants(bytes: &[u8], indexed: bool) -> ResultBytes {
     let mut p = Input(bytes);
+    let prefix = if indexed { text(&mut p)? } else { "" };
+    if prefix.len() > 1024 {
+        return Err(());
+    }
+    let mut layouts = HashMap::new();
     let mut slots = HashMap::new();
     let mut kinds = HashMap::new();
     for _ in 0..p.u32()? {
@@ -177,6 +191,12 @@ pub fn constants(bytes: &[u8]) -> ResultBytes {
         let kind = p.u32()?;
         if kinds.insert(i, kind).is_some() {
             return Err(());
+        }
+        if indexed {
+            if layouts.len() >= 128 {
+                return Err(());
+            }
+            layouts.insert(i, registers::Layout::read(&mut p, kind)?);
         }
         for _ in 0..p.u32()? {
             let j = p.u32()?;
@@ -219,6 +239,8 @@ pub fn constants(bytes: &[u8]) -> ResultBytes {
             let kind = *kinds.get(&i).ok_or(())?;
             if kind == 0 {
                 static_slot(&mut out, *slots.get(&(i, j)).ok_or(())?)?
+            } else if kind >= 5 {
+                out.push_str(&layouts.get(&i).ok_or(())?.fixed(j)?)
             } else {
                 out.push_str(&instance(kind, j)?)
             }
@@ -232,7 +254,11 @@ pub fn constants(bytes: &[u8]) -> ResultBytes {
             return Err(());
         }
     }
-    Ok(out.into_bytes())
+    if indexed {
+        registers::rewrite(&out, prefix, &layouts, &slots)
+    } else {
+        Ok(out.into_bytes())
+    }
 }
 
 fn grouped_type(typ: &str, off: usize) -> Result<(&str, &str, usize), ()> {

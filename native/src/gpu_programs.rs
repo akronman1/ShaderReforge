@@ -94,14 +94,17 @@ fn dxil(s: &[u8]) -> Option<bool> {
             && s.get(start..start + 4)? == b"BC\xc0\xde",
     )
 }
-fn container(s: &[u8]) -> Option<(usize, usize)> {
+type Spans = Vec<(usize, usize)>;
+pub(crate) fn chunk_spans(s: &[u8]) -> Option<(usize, Spans)> {
+    if !s.starts_with(b"DXBC") {
+        return None;
+    }
     let size = u32_at(s, 24)?;
     let count = u32_at(s, 28)?;
     if size > MAX || size > s.len() || count > 4096 || 32 + 4 * count > size {
         return None;
     }
     let mut ranges = Vec::with_capacity(count);
-    let (mut has_dxil, mut good_dxil, mut shader) = (false, false, false);
     for i in 0..count {
         let off = u32_at(s, 32 + i * 4)?;
         if off < 32 + 4 * count {
@@ -113,6 +116,19 @@ fn container(s: &[u8]) -> Option<(usize, usize)> {
             return None;
         }
         ranges.push((off, end));
+    }
+    let mut ordered = ranges.clone();
+    ordered.sort_unstable();
+    if ordered.windows(2).any(|p| p[0].1 > p[1].0) {
+        return None;
+    }
+    Some((size, ranges))
+}
+fn container(s: &[u8]) -> Option<(usize, usize)> {
+    let (size, ranges) = chunk_spans(s)?;
+    let (mut has_dxil, mut good_dxil, mut shader) = (false, false, false);
+    for (off, end) in ranges {
+        let len = end - off - 8;
         let chunk = &s[off + 8..end];
         match &s[off..off + 4] {
             b"DXIL" => {
@@ -124,10 +140,6 @@ fn container(s: &[u8]) -> Option<(usize, usize)> {
             }
             _ => (),
         }
-    }
-    ranges.sort_unstable();
-    if ranges.windows(2).any(|p| p[0].1 > p[1].0) {
-        return None;
     }
     if has_dxil {
         good_dxil.then_some((2, size))

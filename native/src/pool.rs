@@ -77,6 +77,39 @@ pub unsafe extern "C" fn sr_pool_submit_v1(pool: *const Pool, id: u64) -> i32 {
     1
 }
 
+type Complete = extern "C" fn(u32, u64, *const u8, usize);
+
+/// # Safety
+/// Same pool lifetime as submit. The caller keeps complete alive until close.
+/// Input is copied before returning. Output is borrowed only during complete.
+#[no_mangle]
+pub unsafe extern "C" fn sr_pool_program_v1(
+    pool: *const Pool,
+    id: u64,
+    data: *const u8,
+    len: usize,
+    complete: Complete,
+) -> i32 {
+    let Some(pool) = pool.as_ref() else { return 0 };
+    if data.is_null() || len > 33 << 20 || pool.permits.recv().is_err() {
+        return 0;
+    }
+    let packet = std::slice::from_raw_parts(data, len).to_vec();
+    let release = pool.release.clone();
+    pool.executor.spawn_fifo(move || {
+        let slot = rayon::current_thread_index().expect("private Rayon worker") as u32;
+        // No interpreter entry until the complete stage has been translated.
+        let result = std::panic::catch_unwind(|| crate::program::program(&packet));
+        drop(packet);
+        match result {
+            Ok(Ok(out)) => complete(slot, id, out.as_ptr(), out.len()),
+            _ => complete(slot, id, std::ptr::null(), 0),
+        }
+        let _ = release.send(());
+    });
+    1
+}
+
 /// # Safety
 /// Consume a live handle once, on the coordinator thread. Closing drains
 /// accepted jobs before releasing the callback and the shared report.

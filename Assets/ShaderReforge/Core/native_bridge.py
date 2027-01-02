@@ -155,16 +155,22 @@ def _text(packet, value):
     packet.extend(data)
 
 
-def constant_reads(src, names, instancing, uniform, lightmap, sh):
+def constant_reads(src, names, instancing, uniform, lightmap, sh, *, indexed=None):
     if not _transform or not src.isascii() or len(src) > _LIMIT:
         return None
     special = {}
-    for kind, indices in enumerate((instancing, uniform, lightmap, sh), 1):
+    split, custom = {}, {}
+    if indexed is not None:
+        prefix, arrays, clamp, split, custom = indexed
+    for kind, indices in enumerate((instancing, uniform, lightmap, sh, split, custom), 1):
         for index in indices:
             if index in special:
                 return None
             special[index] = kind
-    packet = bytearray(_U32.pack(len(names)))
+    packet = bytearray()
+    if indexed is not None:
+        _text(packet, prefix)
+    packet.extend(_U32.pack(len(names)))
     total = 0
     for index, slots in names.items():
         if type(index) is not int or not 0 <= index <= 0xffffffff:
@@ -175,7 +181,28 @@ def constant_reads(src, names, instancing, uniform, lightmap, sh):
         total += len(slots)
         if total > 65536:
             return None
-        packet.extend(struct.pack('<III', index, kind, len(slots)))
+        packet.extend(struct.pack('<II', index, kind))
+        if indexed is not None:
+            if kind == 0:
+                ranges = arrays.get(index, ())
+                packet.extend(struct.pack('<II', index in clamp, len(ranges)))
+                for start, count, name, dim in ranges:
+                    if not (0 <= start <= 65536 and 0 < count <= 65536 and 0 <= dim <= 4):
+                        return None
+                    packet.extend(struct.pack('<III', start, count, dim))
+                    _text(packet, name)
+            elif kind == 5:
+                packet.extend(_U32.pack(split[index]))
+            elif kind == 6:
+                suffix, stride, fields = custom[index]
+                packet.extend(_U32.pack(stride//16))
+                _text(packet, suffix)
+                packet.extend(_U32.pack(len(fields)))
+                for off, name, typ in fields:
+                    dim = int(typ[-1]) if typ[-1].isdigit() else 1
+                    packet.extend(struct.pack('<II', off, dim))
+                    _text(packet, name)
+        packet.extend(_U32.pack(len(slots)))
         for j, slot in slots.items():
             if len(slot) != 4 or not 0 <= j <= 0xffffffff:
                 return None
@@ -185,6 +212,12 @@ def constant_reads(src, names, instancing, uniform, lightmap, sh):
             if len(packet)+len(src) > _LIMIT:
                 return None
     packet.extend(src.encode('ascii'))
+    if indexed is not None:
+        result = transform(21, bytes(packet))
+        if result is None:
+            return None
+        end = 4 + _U32.unpack_from(result)[0]
+        return result[4:end].decode('utf-8'), result[end:].decode('utf-8')
     result = transform(8, bytes(packet))
     return None if result is None else result.decode('utf-8')
 

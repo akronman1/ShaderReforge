@@ -12,7 +12,7 @@ from dependency_graph import DependencyGraph, LEGACY_ALIASES, recovered_names, l
 from functools import lru_cache, partial
 from modern_bindings import QUALIFICATION, PROBE_QUALIFICATION, declaration_matched
 from dxbc import analyze, full_precision_signature
-from lift2 import lift, operand, swizzle
+from lift2 import lift, operand, swizzle, program_packet, program_result
 from lift import Unsupported
 from compiler_compatibility import EXPLICIT_GS_INIT_SHA256, QUALIFIED_FP64_SHA256
 from sampler_calibration import SOURCE_VERSION, installed_calibration
@@ -636,16 +636,26 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
                 if j not in covered:h.append(f'    if (index == {j}u) value = uint4('+', '.join('asuint('+x+')' if x is not None else '0u' for x in slot)+');')
             h+=['    return value;','}'];helpers[i]='\n'.join(h)
         return f'{prefix}ReadCB{i}({base}u + {expr})'
-    rewritten = None
-    if not bound_custom and not bound_split:
-        rewritten = native_bridge.constant_reads(
-            src, names, bound_instancing, bound_uniform, bound_lightmap, bound_sh)
-    if rewritten is not None:
-        src = rewritten
+    indexed = None
+    if bound_custom or bound_split or '[(' in src:
+        indexed = (prefix, bound_arrays, split_globals, bound_split, bound_custom)
+    rewritten = native_bridge.constant_reads(
+        src, names, bound_instancing, bound_uniform, bound_lightmap, bound_sh, indexed=indexed)
+    if indexed is not None and rewritten is not None:
+        helper, src = rewritten
+        if helper:
+            helpers[None] = helper
     else:
-        src=re.sub(r'^cbuffer facs_cb\d+[^\n]*\n','',src,flags=re.M)
-        src=re.sub(r'\bfacs_b(\d+)\[(\d+)\]',reg,src)
-    src=re.sub(r'\bfacs_b(\d+)\[\((\d+)u \+ (\([^\[\]\n]+?\)\.x)\)\]',dynamic,src)
+        if rewritten is None and indexed is not None and not bound_custom and not bound_split:
+            # Older DLLs can still translate the static portion.
+            rewritten = native_bridge.constant_reads(
+                src, names, bound_instancing, bound_uniform, bound_lightmap, bound_sh)
+        if rewritten is not None:
+            src = rewritten
+        else:
+            src=re.sub(r'^cbuffer facs_cb\d+[^\n]*\n','',src,flags=re.M)
+            src=re.sub(r'\bfacs_b(\d+)\[(\d+)\]',reg,src)
+        src=re.sub(r'\bfacs_b(\d+)\[\((\d+)u \+ (\([^\[\]\n]+?\)\.x)\)\]',dynamic,src)
     need(not re.search(r'\bfacs_b\d+\b',src),'dynamic/unresolved constant indexing')
     tex={};sam={}
     for t in bindings.get('m_TextureParams',[]):
@@ -736,7 +746,14 @@ def stencil_state(st):
 def relift_cached(path, expected, research_fp64=False):
     blob=Path(path).read_bytes()
     need(hashlib.sha256(blob).hexdigest()==expected,'cached DXBC hash mismatch')
-    try:return lift(analyze(blob), explicit_gs_init=expected in EXPLICIT_GS_INIT_SHA256,research_fp64=research_fp64)
+    try:
+        explicit = expected in EXPLICIT_GS_INIT_SHA256
+        if native_bridge._transform and len(blob) <= 32*1024**2:
+            packet = program_packet(blob, explicit_gs_init=explicit, research_fp64=research_fp64)
+            result = native_bridge.transform(20, packet)
+            if result is not None:
+                return program_result(result)['hlsl']
+        return lift(analyze(blob), explicit_gs_init=explicit, research_fp64=research_fp64)
     except (Unsupported,ValueError,TypeError,IndexError) as ex:raise Blocked('native HLSL unavailable: '+str(ex)) from ex
 
 def candidate_source(root, info, sha, research_fp64=False, *, verify_dxbc=False):
