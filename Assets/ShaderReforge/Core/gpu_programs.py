@@ -4,6 +4,7 @@ import struct
 from collections import Counter
 from unity_reader import MAX_BLOCK, Reader, decompress
 from dxbc import dxbc_view
+import native_bridge
 
 D3D11_COMPILER_PLATFORM=4
 MAX_PROGRAM_BYTES=32*1024**2
@@ -38,6 +39,16 @@ def keywords(r,budget):
     return result
 
 def unpack_program(raw):
+    if native_bridge._transform and isinstance(raw,bytes) and len(raw)<=MAX_PROGRAM_BYTES:
+        packet=native_bridge.transform(14,raw)
+        if packet is not None:
+            p=Reader(packet,'<')
+            version,gpu=p.i32(),p.i32()
+            groups=[[p.take(p.u32()).decode('utf-8','replace') for _ in range(p.u32())]
+                    for _ in range(2)]
+            start,length,tail=p.u32(),p.u32(),p.u32()
+            return dict(header_version=version,gpu_program_type=gpu,keywords=groups[0],
+                        local_keywords=groups[1],code_size=length,wrapper_tail_bytes=tail),raw[start:start+length]
     r=Reader(raw,'<');version=r.i32();gpu=r.i32();r.take(12)
     if not 201509030<=version<=209912310:raise ValueError(f'unknown program header {version}')
     if version>=201608170:r.take(4)
@@ -70,6 +81,15 @@ def program_blobs(shader,unity,platforms=(D3D11_COMPILER_PLATFORM,),*, budget=No
         n=r.count(budget.entries);budget.charge(entries=n)
         table_end=4+n*(12 if wide else 8)
         if table_end>len(segments[0]):raise ValueError('truncated shader program table')
+        if native_bridge._transform and MAX_PROGRAM_BYTES==32*1024**2:
+            header=struct.pack(f'<II{len(segments)}I',wide,len(segments),*map(len,segments))
+            table=native_bridge.transform(13,header+segments[0][:table_end])
+            if table is not None:
+                # Charge at yield time, just like the reference iterator.
+                for i,(o,ln,seg) in enumerate(struct.iter_unpack('<III',table)):
+                    budget.charge(raw=ln)
+                    yield int(p),i,seg,segments[seg][o:o+ln]
+                continue
         for i in range(n):
             o=r.u32();ln=r.u32();seg=r.u32() if wide else 0
             if seg>=len(segments) or o+ln>len(segments[seg]):raise ValueError(f'program {i} outside segment')
@@ -122,9 +142,18 @@ def metal_header(code):
     return 88<=size<=len(code) and all(88<=start<=size and length<=size-start
         for start,length in struct.iter_unpack('<QQ',code[24:88]) if start or length)
 
+_FORMATS=('UNKNOWN','DXBC','DXIL','SPIRV','SPIRV_SMOLV','METAL','GLES','GLSL')
+
 def classify(code, gpu_type=None):
     if not code:
         return 'EMPTY', b'', None
+    if (native_bridge._transform and isinstance(code,bytes) and len(code)<=MAX_PROGRAM_BYTES
+            and MAX_PROGRAM_BYTES==32*1024**2):
+        gpu=int(gpu_type) if gpu_type in (2,3,4,5,23,24,25) else 0
+        result=native_bridge.transform(15,struct.pack('<I',gpu)+code)
+        if result is not None:
+            kind,start,length=struct.unpack('<III',result)
+            return _FORMATS[kind],code[start:start+length],start
     start=-1
     while (start:=code.find(b'DXBC',start+1,64))>=0:
         try:

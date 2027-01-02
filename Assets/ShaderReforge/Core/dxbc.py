@@ -67,7 +67,8 @@ def full_precision_signature(signatures, legacy, extended, alternate=None):
         raise ValueError('unsupported extended signature stream/minimum precision')
     return result
 
-def analyze(data, *, binary_stage=None):
+def shader_stream(data):
+    """Validate container and signatures. Consumers must still check instruction lengths."""
     stream = None
     _,chunks=dxbc_view(data); report={'chunks':[{'tag':tag,'length':len(b)} for tag,b in chunks],'signatures':{},'instructions':[]}
     remaining_signatures=MAX_SIGNATURE_ROWS
@@ -86,32 +87,39 @@ def analyze(data, *, binary_stage=None):
         if n!=len(b)//4:raise ValueError('token count mismatch')
         if n>MAX_IR_WORDS:raise ValueError('DXBC IR word budget exceeded')
         report['format']='DXBC';report['profile']=f'{STAGES.get(ver>>16,"type"+str(ver>>16))}_{(ver>>4)&15}_{ver&15}'
-        if binary_stage is not None:
-            stream = b
-            continue
+        stream = b
+    return report, stream
+
+
+def analyze(data, *, binary_stage=None):
+    report, b = shader_stream(data)
+    if b is not None and binary_stage is not None:
+        result = binary_stage(report, b, OPCODES)
+        if result is not None:
+            report['hlsl'], histogram = result
+            report['opcode_histogram'] = histogram
+            report['instruction_count'] = sum(histogram.values())
+            return report
+    if b is not None:
+        n = len(b)//4
         decoded=native_bridge.instructions(b,OPCODES)
         if decoded is not None:
             report['instructions']=decoded
-            continue
-        i=2
-        while i<n:
-            if len(report['instructions'])>=MAX_INSTRUCTIONS:raise ValueError('DXBC IR instruction budget exceeded')
-            token=u32(b,4*i);op=token&0x7ff;length=(token>>24)&127
-            if op==53:
-                if i+1>=n:raise ValueError('truncated customdata')
-                length=u32(b,4*(i+1))
-            if length<1 or i+length>n:raise ValueError(f'bad instruction at word {i}')
-            tokens=[f'{word:08x}' for (word,) in struct.iter_unpack('<I',b[4*i:4*(i+length)])]
-            report['instructions'].append({'offset_dword':i,'opcode':op,'name':OPCODES[op] if op<len(OPCODES) else f'op_{op}','tokens':tokens})
-            i+=length
-    if stream is not None:
-        # Validate all chunks and signatures before invoking the fused lifter.
-        result = binary_stage(report, stream, OPCODES)
-        if result is None:
-            return analyze(data)
-        report['hlsl'], histogram = result
-        report['opcode_histogram'] = histogram
-        report['instruction_count'] = sum(histogram.values())
-        return report
+        else:
+            _decode_words(report,b,n)
     report['instruction_count']=len(report['instructions']);report['opcode_histogram']=dict(collections.Counter(i['name'] for i in report['instructions']))
     return report
+
+
+def _decode_words(report,b,n):
+    i=2
+    while i<n:
+        if len(report['instructions'])>=MAX_INSTRUCTIONS:raise ValueError('DXBC IR instruction budget exceeded')
+        token=u32(b,4*i);op=token&0x7ff;length=(token>>24)&127
+        if op==53:
+            if i+1>=n:raise ValueError('truncated customdata')
+            length=u32(b,4*(i+1))
+        if length<1 or i+length>n:raise ValueError(f'bad instruction at word {i}')
+        tokens=[f'{word:08x}' for (word,) in struct.iter_unpack('<I',b[4*i:4*(i+length)])]
+        report['instructions'].append({'offset_dword':i,'opcode':op,'name':OPCODES[op] if op<len(OPCODES) else f'op_{op}','tokens':tokens})
+        i+=length

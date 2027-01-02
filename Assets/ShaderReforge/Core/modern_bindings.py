@@ -4,9 +4,10 @@ Independently inferred from serialized records and checked against DXBC
 program type, wrapper keywords and declaration registers. Not a runtime proof.
 Unsupported layouts fail closed. No code from third-party readers is included.
 """
-import collections, hashlib, re
+import collections, hashlib, json, re, struct
+import native_bridge
 from unity_reader import Reader
-from dxbc import analyze
+from dxbc import analyze, shader_stream
 
 VERSION = 202012090
 QUALIFICATION = 'UNITY_2022_3_22F1_D3D11_DECLARATION_MATCH'
@@ -42,6 +43,10 @@ def unique(rows, key, label):
 
 def decode(raw):
     require(len(raw)<=4*1024**2 and len(raw)%4==0,'parameter blob extent')
+    if native_bridge._transform:
+        packet = native_bridge.transform(17, bytes(raw))
+        if packet is not None:
+            return json.loads(packet)
     r=Reader(raw,'<');require(r.i32()==VERSION,'unsupported parameter version')
     def name(empty=False):
         n=r.count(4096);v=r.take(n).decode('ascii');r.align()
@@ -167,6 +172,23 @@ def declaration_inventory(ir):
     require(not structured.keys() & tex.keys(),'overlapping SRV declarations')
     return (ir.get('profile'),cb,tex,sam,structured)
 
+def binary_inventory(data):
+    if native_bridge._transform:
+        header, stream = shader_stream(data)
+        if stream is not None:
+            packet = native_bridge.transform(18, bytes(stream))
+            if packet is not None:
+                cb, tex, sam, structured = {}, {}, set(), {}
+                groups = {89:cb, 88:tex, 162:structured}
+                for op, slot, value in struct.iter_unpack('<III', packet):
+                    if op == 90:
+                        sam.add(slot)
+                    else:
+                        groups[op][slot] = value
+                return header['profile'], cb, tex, sam, structured
+    return declaration_inventory(analyze(data))
+
+
 def verify_declarations(bindings, inventory, stage):
     profile,cb,tex,sam=inventory[:4]
     require(stage in STAGES and profile in (STAGES[stage]+'_4_0',STAGES[stage]+'_4_1',STAGES[stage]+'_5_0'),'DXBC stage/profile mismatch')
@@ -247,7 +269,7 @@ def build(shader,entries,root,unity,platform,*,probe_source=False):
                         sha=e['sha256'];v['candidates']=[dict(platform=4,sha256=sha,format='DXBC')]
                         if param not in param_cache:param_cache[param]=decode(verified_bytes(p,p['entry_sha256']))
                         bindings=merge(param_cache[param],common)
-                        if (sha,e['file']) not in cache:cache[sha,e['file']]=declaration_inventory(analyze(verified_bytes(e,sha)))
+                        if (sha,e['file']) not in cache:cache[sha,e['file']]=binary_inventory(verified_bytes(e,sha))
                         verify_declarations(bindings,cache[sha,e['file']],stage)
                         require({15:'vs_4_0',16:'vs_5_0',17:'ps_4_0',18:'ps_5_0',19:'gs_4_0',20:'gs_5_0',21:'hs_5_0',22:'ds_5_0'}.get(typ)==cache[sha,e['file']][0],'GPU type/profile mismatch')
                         v.update(bindings=bindings,binding_status='MATCHED',modern_qualification=qualification,parameter_sha256=p['entry_sha256'])

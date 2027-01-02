@@ -1,5 +1,5 @@
 """Exact desktop variant domains. No invented stages or missing combinations."""
-import itertools, re, math
+import itertools, re, math, struct
 import native_bridge
 from modern_bindings import QUALIFICATION, declaration_matched
 STEREO={'UNITY_SINGLE_PASS_STEREO','STEREO_INSTANCING_ON','STEREO_MULTIVIEW_ON'}
@@ -24,10 +24,35 @@ def stage_table(variants, stage):
     require(table,'missing desktop '+stage)
     return table
 
+def _native_groups(domain, keys, scopes, sparse):
+    if not native_bridge._transform or len(keys)>64 or not 1<=len(domain)<=4096:
+        return None
+    names=sorted(keys)
+    if any(scopes.get(k,'global') not in ('local','global') for k in names):
+        return None
+    bits={name:1<<i for i,name in enumerate(names)}
+    local=sum(bits[k] for k in names if scopes.get(k)=='local')
+    packet=bytearray(struct.pack('<IQQI',sparse,local,(1<<len(names))-1,len(domain)))
+    for row in domain:
+        packet.extend(struct.pack('<Q',sum(bits.get(k,0) for k in row)))
+    data=native_bridge.transform(19,bytes(packet))
+    if data is None:
+        return None
+    result=[]
+    for mask,empty in struct.iter_unpack('<QB',data):
+        choices=[frozenset()] if empty else []
+        choices.extend(frozenset([k]) for k in names if mask & bits[k])
+        result.append(('local' if mask & local else 'global',choices))
+    return result
+
+
 def factor_domain(domain, scopes):
     """Infer mutually exclusive groups; prove exact Cartesian equality before emitting."""
     require(domain,'empty keyword domain')
     fixed=set.intersection(*(set(k) for k in domain)); keys=set.union(*(set(k) for k in domain))-fixed
+    native=_native_groups(domain,keys,scopes,False)
+    if native is not None:
+        return fixed,native
     edges={k:{j for j in keys-{k} if not any({k,j}<=v for v in domain)} for k in keys}
     groups=[]; remaining=set(keys)
     while remaining:
@@ -56,17 +81,19 @@ def sparse_groups(domain, scopes, limit=4096, research_default=False):
     require(domain,'empty keyword domain')
     fixed=set.intersection(*(set(k) for k in domain)); keys=set.union(*(set(k) for k in domain))-fixed
     require(not any(k.startswith('UNITY_PASS_') for k in keys),'dynamic implicit Unity pass keyword')
-    edges={k:{j for j in keys-{k} if scopes.get(k,'global')==scopes.get(j,'global') and not any({k,j}<=v for v in domain)} for k in keys}
-    # Deterministic clique partition. A keyword appears in exactly one group.
-    remaining=set(keys); groups=[]
-    while remaining:
-        start=min(remaining,key=lambda k:(-len(edges[k]&remaining),k)); component={start}
-        for k in sorted(remaining-{start},key=lambda k:(-len(edges[k]&remaining),k)):
-            if component<=edges[k]:component.add(k)
-        remaining-=component
-        choices=[frozenset([k]) for k in sorted(component)]
-        if any(not (component&k) for k in domain):choices.insert(0,frozenset())
-        groups.append((scopes.get(start,'global'),choices))
+    groups=_native_groups(domain,keys,scopes,True)
+    if groups is None:
+        edges={k:{j for j in keys-{k} if scopes.get(k,'global')==scopes.get(j,'global') and not any({k,j}<=v for v in domain)} for k in keys}
+        # Deterministic clique partition. A keyword appears in exactly one group.
+        remaining=set(keys); groups=[]
+        while remaining:
+            start=min(remaining,key=lambda k:(-len(edges[k]&remaining),k)); component={start}
+            for k in sorted(remaining-{start},key=lambda k:(-len(edges[k]&remaining),k)):
+                if component<=edges[k]:component.add(k)
+            remaining-=component
+            choices=[frozenset([k]) for k in sorted(component)]
+            if any(not (component&k) for k in domain):choices.insert(0,frozenset())
+            groups.append((scopes.get(start,'global'),choices))
     count=1
     for _,choices in groups:count*=len(choices)
     require(count<=limit,'sparse keyword expansion exceeds limit')

@@ -13,6 +13,9 @@ macro_rules! check {
         }
     };
 }
+#[path = "gpu_extract.rs"]
+pub(crate) mod gpu_extract;
+
 fn lanes(mask: u32) -> String {
     LANES
         .chars()

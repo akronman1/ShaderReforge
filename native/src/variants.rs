@@ -91,3 +91,84 @@ fn projected(a: &Stage, b: &Stage) -> ResultBytes {
     }
     Ok(out)
 }
+
+// Input rows contain only non-fixed keywords, numbered in lexical order.
+// Build co-occurrence masks once instead of rescanning every pair of names.
+pub fn groups(bytes: &[u8]) -> ResultBytes {
+    let mut p = Input(bytes);
+    let sparse = p.u32()? != 0;
+    let local = p.u64()?;
+    let stage = read_stage(&mut p)?;
+    if !p.0.is_empty() {
+        return Err(());
+    }
+    let mut seen = [0u64; 64];
+    let mut union = 0;
+    for &row in &stage.keys {
+        union |= row;
+        let mut active = row;
+        while active != 0 {
+            seen[active.trailing_zeros() as usize] |= row;
+            active &= active - 1;
+        }
+    }
+    if union != stage.mask {
+        return Err(());
+    }
+    let edges = |i: usize| {
+        let scope = if !sparse {
+            u64::MAX
+        } else if local & (1 << i) != 0 {
+            local
+        } else {
+            !local
+        };
+        union & scope & !seen[i]
+    };
+    let mut remaining = union;
+    let mut result = Vec::new();
+    let mut product = 1usize;
+    while remaining != 0 {
+        let component = if sparse {
+            let mut order: Vec<usize> = (0..64).filter(|i| remaining & (1u64 << i) != 0).collect();
+            order.sort_by_key(|&i| (std::cmp::Reverse((edges(i) & remaining).count_ones()), i));
+            let mut group = 0;
+            for i in order {
+                if group & !edges(i) == 0 {
+                    group |= 1u64 << i;
+                }
+            }
+            group
+        } else {
+            let i = remaining.trailing_zeros() as usize;
+            let group = edges(i) | (1u64 << i);
+            if group & local != 0 && group & !local != 0 {
+                return Err(());
+            }
+            let mut test = group;
+            while test != 0 {
+                let j = test.trailing_zeros() as usize;
+                if (edges(j) | (1u64 << j)) != group {
+                    return Err(());
+                }
+                test &= test - 1;
+            }
+            group
+        };
+        let empty = stage.keys.iter().any(|row| row & component == 0);
+        remaining &= !component;
+        result.extend(component.to_le_bytes());
+        result.push(empty as u8);
+        if !sparse {
+            product = product
+                .checked_mul(component.count_ones() as usize + empty as usize)
+                .ok_or(())?;
+        }
+    }
+    // Each distinct row selects at most one element per group. Equal
+    // cardinality therefore proves that every combination is present.
+    if !sparse && product != stage.keys.len() {
+        return Err(());
+    }
+    Ok(result)
+}

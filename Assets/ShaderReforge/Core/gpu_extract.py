@@ -1,7 +1,9 @@
 """Preserve non-D3D programs separately from the qualified graphics pipeline."""
 import hashlib
 import re
-from dxbc import analyze
+import struct
+import native_bridge
+from dxbc import analyze, shader_stream
 from gpu_programs import classify, MAX_PROGRAM_BYTES
 
 EXT = {'GLSL':'glsl', 'GLES':'gles.glsl', 'SPIRV':'spv', 'SPIRV_SMOLV':'smolv.bin',
@@ -214,10 +216,68 @@ def vector_compute(ir, name, variant):
 
 
 
+def _native_compute(ir, name, variant, stream=None):
+    """Pack bounded SM5 metadata. Declined kernels retain Python diagnostics."""
+    if not native_bridge._transform:
+        return None
+    try:
+        if any(variant.get(k) for k in ('textures','cbs','builtinSamplers')):
+            return None
+        inputs = variant.get('inBuffers', [])
+        outputs = variant.get('outBuffers', [])
+        size = variant['threadGroupSize']
+        rows = ir['instructions']
+        if (len(inputs)>1 or len(outputs)!=1 or not isinstance(size,list) or len(size)!=3
+                or (stream is None and (not 0<len(rows)<=8192 or rows[-1]['tokens']!=['0100003e']))):
+            return None
+        packet = bytearray()
+        names = set()
+
+        def identifier(value):
+            if value in names or not re.fullmatch(r'[A-Za-z_]\w{0,127}',value,re.ASCII):
+                raise ValueError('invalid identifier')
+            names.add(value)
+            packet.extend(struct.pack('<I',len(value)))
+            packet.extend(value.encode('ascii'))
+
+        def resource(item):
+            identifier(item['name'])
+            slot = item['bindPoint']
+            dim = item.get('texDimension',-1)
+            if type(slot) is not int or dim not in (-1,2):
+                raise ValueError('unsupported resource')
+            packet.extend(struct.pack('<Ii',slot,dim))
+
+        identifier(name)
+        packet.extend(struct.pack('<3I',*size))
+        resource(outputs[0])
+        packet.extend(struct.pack('<I',len(inputs)))
+        if inputs:
+            resource(inputs[0])
+        if stream is not None:
+            packet.extend(struct.pack('<I',0xffffffff))
+            packet.extend(stream)
+        else:
+            packet.extend(struct.pack('<I',len(rows)-1))
+        for row in rows[:-1]:
+            tokens = row['tokens']
+            if not 1<=len(tokens)<=127:
+                return None
+            packet.extend(struct.pack(f'<{len(tokens)+2}I',row['opcode'],len(tokens),
+                                      *(int(token,16) for token in tokens)))
+    except (ValueError,TypeError,KeyError,IndexError,struct.error,OverflowError):
+        return None
+    result = native_bridge.transform(16,bytes(packet))
+    return None if result is None else result.decode('ascii')
+
+
 def compute_source(ir, name, variant):
     """SM5 scalar uint arithmetic and stores to one 4-byte structured UAV."""
     require(ir.get('profile') == 'cs_5_0', 'requires cs_5_0')
     require(re.fullmatch(r'[A-Za-z_]\w{0,127}', name, re.ASCII), 'invalid kernel identifier')
+    source = _native_compute(ir, name, variant)
+    if source is not None:
+        return source
     if variant.get('inBuffers') or any(inst['opcode'] in (0,14,50,56,86,156,160) for inst in ir['instructions']):
         return vector_compute(ir,name,variant)
     buffers = variant.get('outBuffers', [])
@@ -329,9 +389,17 @@ def extract_compute(obj, folder, out, qualified):
                         row['status']='UNKNOWN_FORMAT'
                     if fmt!='DXBC' or not qualified or row['renderer']!=2:
                         continue
-                    ir=analyze(data)
-                    row['profile']=ir.get('profile')
-                    source=compute_source(ir,row['kernel'],v)
+                    source=None
+                    if native_bridge._transform:
+                        header,stream=shader_stream(data)
+                        if stream is not None and header.get('profile')=='cs_5_0':
+                            source=_native_compute(header,row['kernel'],v,stream)
+                    if source is None:
+                        ir=analyze(data)
+                        row['profile']=ir.get('profile')
+                        source=compute_source(ir,row['kernel'],v)
+                    else:
+                        row['profile']='cs_5_0'
                     path=folder/f'kernel_{len(rows):04d}.compute'
                     path.write_text(source,encoding='utf-8',newline='\n')
                     row.update(candidate=path.relative_to(out).as_posix(),status='CANDIDATE_UNVALIDATED')

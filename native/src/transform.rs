@@ -48,6 +48,13 @@ pub unsafe extern "C" fn sr_transform_v1(
         10 => crate::project_export::variants(input),
         11 => crate::project_export::resources(input),
         12 => crate::lift2::binary_stage(input),
+        13 => crate::gpu_programs::table(input),
+        14 => crate::gpu_programs::unpack(input),
+        15 => crate::gpu_programs::classify(input),
+        16 => crate::lift2::gpu_extract::compute(input),
+        17 => crate::modern_bindings::decode(input),
+        18 => crate::modern_bindings::inventory(input),
+        19 => crate::variants::groups(input),
         _ => Err(()),
     });
     if let Ok(Ok(out)) = result {

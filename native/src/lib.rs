@@ -1,8 +1,10 @@
 //! Optional Windows x64 hot paths. No file I/O or retained pointers.
 mod dxbc;
+mod gpu_programs;
 mod hlsl;
 mod lift2;
 mod lzma;
+mod modern_bindings;
 mod pool;
 mod project_export;
 mod transform;
