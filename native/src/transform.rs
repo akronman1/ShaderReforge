@@ -47,6 +47,7 @@ pub unsafe extern "C" fn sr_transform_v1(
         9 => crate::project_export::buffers(input),
         10 => crate::project_export::variants(input),
         11 => crate::project_export::resources(input),
+        12 => crate::lift2::binary_stage(input),
         _ => Err(()),
     });
     if let Ok(Ok(out)) = result {

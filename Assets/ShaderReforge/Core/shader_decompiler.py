@@ -2,6 +2,7 @@
 """ShaderReforge. From bytecode to source."""
 import argparse, collections, hashlib, json, re, subprocess, sys, tempfile
 from pathlib import Path
+from queue import SimpleQueue
 from concurrent.futures.process import BrokenProcessPool
 from parallel_jobs import add_workers, worker_pool
 from unity_reader import NameFilteredShader, native_objects, unitypy_objects, SchemaRegistry
@@ -11,7 +12,8 @@ from gpu_extract import extract_compute, save_payload, EXT
 from gpu_programs import D3D11_COMPILER_PLATFORM, SegmentBudget, classify, program_blobs, unpack_program
 from reconstruct import skeleton, keyword_names
 from lift import Unsupported
-from lift2 import lift
+from lift2 import lift, binary_stage
+from native_bridge import _transform
 from selection import selection_reason
 from shader_selection import selection_closure
 
@@ -128,12 +130,12 @@ def _decode_program(path,data,save_ir):
     path.write_bytes(data)
     info={}
     try:
-        ir=analyze(data)
+        ir = analyze(data, binary_stage=binary_stage) if _transform and not save_ir else analyze(data)
         info.update(profile=ir.get('profile'),instruction_count=ir['instruction_count'],
                     opcode_histogram=ir['opcode_histogram'],ir_status='PARSED')
         if save_ir:write_json(path.with_suffix('.ir.json'),ir,pretty=False)
         try:
-            candidate=lift(ir)
+            candidate = ir["hlsl"] if "hlsl" in ir else lift(ir)
             hlsl=path.with_suffix('.native.hlsl')
             hlsl.write_text(candidate,encoding='utf-8')
             info.update(hlsl_status='NATIVE_CANDIDATE_UNVALIDATED',hlsl_file='programs/'+hlsl.name)
@@ -151,8 +153,24 @@ def run(args):
         return _run(args,pool,workers)
 
 
+class _ProgramFailure(RuntimeError):
+    """A reserved digest has no result. Do not publish a partial entry."""
+
+
 def _run(args,pool,workers):
-    pending=collections.deque()
+    pending = {}
+    completed = SimpleQueue()
+
+    def collect_one():
+        # A long stage must not stall dispatch of unrelated short stages.
+        # Updating the original record keeps by_hash in discovery order.
+        job = completed.get()
+        target = pending.pop(job)
+        try:
+            target.update(job.result())
+        except Exception as exc:
+            raise _ProgramFailure(f"Failed to write {target['file']}: {exc}") from exc
+
     src=Path(args.bundle).resolve();out=Path(args.output).resolve()
     if not src.is_file():raise ValueError('input file not found')
     if out.exists() and (not out.is_dir() or any(out.iterdir())):raise ValueError('choose a new or empty output directory (no overwrite)')
@@ -261,10 +279,10 @@ def _run(args,pool,workers):
                             info={'format':fmt,'bytes':len(data),'file':path.relative_to(out).as_posix(),'hlsl_status':'NOT_REQUESTED'}
                             if pool is not None:
                                 if len(pending)>=workers*2:
-                                    target,job=pending[0]
-                                    target.update(job.result())
-                                    pending.popleft()
-                                pending.append((info,pool.submit(_decode_program,path,data,args.ir)))
+                                    collect_one()
+                                job = pool.submit(_decode_program, path, data, args.ir)
+                                pending[job] = info
+                                job.add_done_callback(completed.put)
                             else:
                                 info.update(_decode_program(path,data,args.ir))
                             by_hash[digest]=info
@@ -287,16 +305,15 @@ def _run(args,pool,workers):
                     elif data:
                         entry['unsupported_payload_sha256']=sha(data)
                         errors.append({'blob_index':i,'platform':p,'error':f'Unsupported payload format {fmt} in compiler slot {p}'})
-                except BrokenProcessPool:raise
+                except (BrokenProcessPool, _ProgramFailure):raise
                 except Exception as ex:
                     entry['format']='ERROR';entry['error']=str(ex);errors.append({'blob_index':i,'platform':p,'error':str(ex)})
                 entries.append(entry)
-        except BrokenProcessPool:raise
+        except (BrokenProcessPool, _ProgramFailure):raise
         except Exception as ex:errors.append({'error':str(ex)})
         # Modern binding validation reads the DXBC files produced above.
         while pending:
-            target,job=pending.popleft()
-            target.update(job.result())
+            collect_one()
         vv=variants(obj,entries)
         probe_source=getattr(args,'probe_modern_source',False)
         if modern and (unity=='2022.3.22f1' or probe_source) and is_windows_target(platform) and qualified_slots(obj.get('platforms'),unity):

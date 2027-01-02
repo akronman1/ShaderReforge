@@ -67,7 +67,8 @@ def full_precision_signature(signatures, legacy, extended, alternate=None):
         raise ValueError('unsupported extended signature stream/minimum precision')
     return result
 
-def analyze(data):
+def analyze(data, *, binary_stage=None):
+    stream = None
     _,chunks=dxbc_view(data); report={'chunks':[{'tag':tag,'length':len(b)} for tag,b in chunks],'signatures':{},'instructions':[]}
     remaining_signatures=MAX_SIGNATURE_ROWS
     shader_seen=False
@@ -85,6 +86,9 @@ def analyze(data):
         if n!=len(b)//4:raise ValueError('token count mismatch')
         if n>MAX_IR_WORDS:raise ValueError('DXBC IR word budget exceeded')
         report['format']='DXBC';report['profile']=f'{STAGES.get(ver>>16,"type"+str(ver>>16))}_{(ver>>4)&15}_{ver&15}'
+        if binary_stage is not None:
+            stream = b
+            continue
         decoded=native_bridge.instructions(b,OPCODES)
         if decoded is not None:
             report['instructions']=decoded
@@ -100,5 +104,14 @@ def analyze(data):
             tokens=[f'{word:08x}' for (word,) in struct.iter_unpack('<I',b[4*i:4*(i+length)])]
             report['instructions'].append({'offset_dword':i,'opcode':op,'name':OPCODES[op] if op<len(OPCODES) else f'op_{op}','tokens':tokens})
             i+=length
+    if stream is not None:
+        # Validate all chunks and signatures before invoking the fused lifter.
+        result = binary_stage(report, stream, OPCODES)
+        if result is None:
+            return analyze(data)
+        report['hlsl'], histogram = result
+        report['opcode_histogram'] = histogram
+        report['instruction_count'] = sum(histogram.values())
+        return report
     report['instruction_count']=len(report['instructions']);report['opcode_histogram']=dict(collections.Counter(i['name'] for i in report['instructions']))
     return report

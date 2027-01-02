@@ -1,4 +1,9 @@
-"""Exercise the spawn path and cross-shader ordering on a tiny saved analysis."""
+"""Exercise worker isolation and cross-shader ordering on a tiny saved analysis."""
+import os
+import struct
+from contextvars import ContextVar
+from threading import Barrier, get_ident
+from unittest.mock import patch
 import json
 import io
 from contextlib import redirect_stdout
@@ -15,6 +20,59 @@ from shader_decompiler import _decode_program
 
 
 class ParallelTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('SHADERREFORGE_NATIVE'), 'requires the Rust DLL')
+    def test_rayon_binary_stage(self):
+        from dxbc import analyze
+        from lift2 import binary_stage, lift
+        # A minimal vertex stage with one output and a return instruction.
+        output = struct.pack('<8I', 1, 8, 32, 0, 1, 3, 0, 15) + b'SV_Position\0'
+        tokens = struct.pack('<3I', 0x10050, 3, 0x0100003e)
+        body = b''
+        offsets = []
+        for tag, payload in [(b'ISGN', bytes(8)), (b'OSGN', output), (b'SHDR', tokens)]:
+            offsets.append(44 + len(body))
+            body += tag + struct.pack('<I', len(payload)) + payload
+        data = b'DXBC' + bytes(16) + struct.pack('<6I', 1, 44+len(body), 3, *offsets) + body
+        full = analyze(data)
+        expected = lift(full)
+        with patch.dict(os.environ, SHADERREFORGE_PARALLEL='rust'):
+            with worker_pool(3) as pool:
+                tasks = [pool.submit(lambda: analyze(data, binary_stage=binary_stage)) for _ in range(12)]
+                for task in tasks:
+                    summary = task.result(timeout=10)
+                    self.assertEqual(summary['hlsl'], expected)
+                    self.assertEqual(summary['opcode_histogram'], full['opcode_histogram'])
+                    self.assertEqual(summary['instruction_count'], full['instruction_count'])
+
+    @unittest.skipUnless(os.getenv('SHADERREFORGE_NATIVE'), 'requires the Rust DLL')
+    def test_rayon_slots(self):
+        state = ContextVar('worker_state')
+        gate = Barrier(3, timeout=10)
+
+        def initialize():
+            state.set([get_ident(), 0])
+
+        def job():
+            local = state.get()
+            self.assertEqual(local[0], get_ident())
+            local[1] += 1
+            gate.wait()
+            return get_ident(), local[1]
+
+        with patch.dict(os.environ, SHADERREFORGE_PARALLEL='rust'):
+            with worker_pool(3, initialize) as pool:
+                self.assertEqual(pool.backend, 'rust')
+                for count in range(1, 4):
+                    tasks = [pool.submit(job) for _ in range(3)]
+                    results = [f.result(timeout=15) for f in tasks]
+                    self.assertEqual(len(set(results)), 3)
+                    self.assertEqual({value for _, value in results}, {count})
+                with self.assertRaises(ZeroDivisionError):
+                    pool.submit(lambda: 1/0).result(timeout=10)
+                tasks = [pool.submit(abs, -i) for i in range(100)]
+                self.assertEqual([f.result(timeout=10) for f in tasks], list(range(100)))
+            self.assertIsNone(state.get(None))
+
     def test_progress_order(self):
         independent=Future()
         independent.set_result(({},[]))

@@ -3,6 +3,7 @@ import native_bridge
 from parallel_jobs import add_workers, worker_pool, export_progress
 import os, collections, json, re, hashlib, shutil, uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from reconstruct import quote, prop, tags, state, repair_variant_keywords, skeleton
 from variant_export import plan, directives, condition, inspect_domain, fog_snapshot, expanded_domain
@@ -1314,6 +1315,8 @@ def _make_builder(root,stage,r,namespace,names,published,calibration,allow_spars
                   compatibility,experimental_modern,probe_source,*,pending=None):
     # Each worker owns a graph. Only the coordinator can recurse across shaders.
     worker=pending is None
+    if worker:
+        names = names.copy()
     results={}
     diagnostics=[]
     modern_rows={}
@@ -1504,13 +1507,16 @@ def _make_builder(root,stage,r,namespace,names,published,calibration,allow_spars
     return finish,diagnostics
 
 
+_worker_finish = ContextVar('shader_worker_finish')
+
+
 def _init_shader_worker(*settings):
-    global _worker_finish
-    _worker_finish,_=_make_builder(*settings)
+    finish, _ = _make_builder(*settings)
+    _worker_finish.set(finish)
 
 
 def _shader_job(key):
-    return _worker_finish(key)
+    return _worker_finish.get()(key)
 
 
 def _export_report(root,project,allow_sparse,output_parent,compatibility,experimental_modern=False,probe_source=False,workers=1):

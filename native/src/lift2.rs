@@ -2073,3 +2073,48 @@ fn translate(bytes: &[u8]) -> Option<Vec<u8>> {
 pub fn lift(bytes: &[u8]) -> ResultBytes {
     translate(bytes).ok_or(())
 }
+
+/// Default analysis needs HLSL and a histogram, not a Python dictionary
+/// per instruction. Preserve opcode order by recording each first sighting.
+pub fn binary_stage(bytes: &[u8]) -> ResultBytes {
+    let mut input = Input(bytes);
+    let mut state = State::parse(&mut input).ok_or(())?;
+    let n = input.u32()?;
+    if n > 2048 {
+        return Err(());
+    }
+    let mut names = Vec::with_capacity(n);
+    for _ in 0..n {
+        names.push(text(&mut input).ok_or(())?);
+    }
+    let mut counts = [0u32; 2048];
+    let mut order = Vec::new();
+    let mut words = Vec::new();
+    crate::dxbc::walk(input.0, |offset, opcode, raw| {
+        state.offset = offset as u32;
+        if counts[opcode] == 0 {
+            order.push(opcode);
+        }
+        counts[opcode] += 1;
+        words.clear();
+        words.extend(raw.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)));
+        let fallback;
+        let name = match names.get(opcode) {
+            Some(name) => *name,
+            None => {
+                fallback = format!("op_{opcode}");
+                &fallback
+            }
+        };
+        state.instruction(name, &words).ok_or(())
+    })?;
+    let hlsl = state.finish().ok_or(())?;
+    let mut out = Vec::with_capacity(4 + order.len() * 8 + hlsl.len());
+    out.extend((order.len() as u32).to_le_bytes());
+    for op in order {
+        out.extend((op as u32).to_le_bytes());
+        out.extend(counts[op].to_le_bytes());
+    }
+    out.extend(hlsl);
+    Ok(out)
+}

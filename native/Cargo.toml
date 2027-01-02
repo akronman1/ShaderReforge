@@ -7,6 +7,7 @@ license = "OSL-3.0"
 
 [dependencies]
 lzma-rust2 = { version = "=0.21.0", default-features = false, features = ["std", "optimization"] }
+rayon = "1.12.0"
 
 [lib]
 crate-type = ["cdylib"]

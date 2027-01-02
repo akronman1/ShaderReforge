@@ -101,8 +101,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/dxbc.py",
-      "sha256": "44722ff013be67a8894a3d1130f417e05d1c12247fe96ce7598648144983d5c9",
-      "size": 6265
+      "sha256": "2a2113f325674980d367693e7decf18aec1de069a7ec55be8f8ae8d618e84ce1",
+      "size": 6781
     },
     {
       "path": "Assets/ShaderReforge/Core/dxbc.py.meta",
@@ -151,8 +151,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/lift2.py",
-      "sha256": "0209fc4820fa365ff67b645b965eb768a29337a4a1c04b89e56900e9ac5ec83d",
-      "size": 58183
+      "sha256": "47ce1fd69bda1940201598929c4f4569808bc2a2add71938246480cb1d3adb30",
+      "size": 59473
     },
     {
       "path": "Assets/ShaderReforge/Core/lift2.py.meta",
@@ -181,8 +181,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/parallel_jobs.py",
-      "sha256": "cf49f898214cc318f0f04ddb6856907bba0c264059c3cf701d70062ec9560587",
-      "size": 1632
+      "sha256": "7d4189b13243969bee033610191e466ce26f589da44386643bc0919639c38bac",
+      "size": 5193
     },
     {
       "path": "Assets/ShaderReforge/Core/parallel_jobs.py.meta",
@@ -191,8 +191,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/project_export.py",
-      "sha256": "87470809808596cfdcec8284c529fdda0e47df6fdebfc10e291555983e5ad7d1",
-      "size": 123428
+      "sha256": "d3049141343e32b02f32f27558c660754ec423330c6f4a04c4d7f52932012248",
+      "size": 123567
     },
     {
       "path": "Assets/ShaderReforge/Core/project_export.py.meta",
@@ -261,8 +261,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/shader_decompiler.py",
-      "sha256": "d77ca408bcc55e9269b2d61b71139c9deb6b0ff7633f9ba0d515e06d80979764",
-      "size": 30111
+      "sha256": "477a82236d9db77938456f876a79715f8138c1b5d12c0a96c291e88505be9a0a",
+      "size": 30806
     },
     {
       "path": "Assets/ShaderReforge/Core/shader_decompiler.py.meta",

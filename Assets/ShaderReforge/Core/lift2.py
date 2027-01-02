@@ -3,6 +3,7 @@ Register storage is uint4: preserve bits across float/int/uint uses. Unsupported
 instructions or addressing modes fail closed. No Unity resource binding yet.
 """
 import struct
+from functools import lru_cache
 import native_bridge
 from lift import Unsupported, require, mask, swizzle, sem, sig_mask, COMP
 from dxbc import full_precision_signature
@@ -41,7 +42,13 @@ def operand(w,pos,depth=0):
     return _python_operand(w,pos,depth)
 
 
-def _lift_packet(ir,flags):
+def _append_text(packet, value):
+    encoded = value.encode('ascii')
+    packet.extend(struct.pack('<I', len(encoded)))
+    packet.extend(encoded)
+
+
+def _lift_header(ir,flags):
     # All integers are little-endian u32. Strings have a byte length prefix.
     # Preserve the existing hex tokens instead of parsing each with int().
     profile=ir['profile']
@@ -51,22 +58,55 @@ def _lift_packet(ir,flags):
     if inputs is None or outputs is None:return None
     packet=bytearray(struct.pack('<I',flags))
 
-    def text(value):
-        encoded=value.encode('ascii')
-        packet.extend(struct.pack('<I',len(encoded)))
-        packet.extend(encoded)
-
-    text(profile)
+    _append_text(packet, profile)
     for rows in (inputs,outputs):
         packet.extend(struct.pack('<I',len(rows)))
         for sig in rows:
-            text(sig['semantic'])
+            _append_text(packet, sig['semantic'])
             packet.extend(struct.pack('<6I',sig['index'],sig['register'],sig['component_type'],
                                       sig['mask'],sig.get('system_value',0),sig.get('stream',0)))
+    return packet
+
+
+@lru_cache(maxsize=1)
+def _opcode_packet(opcodes):
+    packet = bytearray(struct.pack('<I', len(opcodes)))
+    for name in opcodes:
+        _append_text(packet, name)
+    return bytes(packet)
+
+
+def binary_stage(ir, stream, opcodes):
+    """Default lift flags, no materialized token IR. Declines retry via analyze."""
+    if not native_bridge._transform:
+        return None
+    try:
+        packet = _lift_header(ir, 1 << 4)
+        if packet is None:
+            return None
+        packet.extend(_opcode_packet(tuple(opcodes)))
+        packet.extend(stream)
+    except (KeyError, ValueError, TypeError, AttributeError, struct.error):
+        return None
+    result = native_bridge.transform(12, bytes(packet))
+    if result is None:
+        return None
+    end = 4 + 8 * struct.unpack_from('<I', result)[0]
+    histogram = {}
+    for op, count in struct.iter_unpack('<II', memoryview(result)[4:end]):
+        name = opcodes[op] if op < len(opcodes) else f'op_{op}'
+        histogram[name] = histogram.get(name, 0) + count
+    return result[end:].decode('ascii'), histogram
+
+
+def _lift_packet(ir, flags):
+    packet = _lift_header(ir, flags)
+    if packet is None:
+        return None
     packet.extend(struct.pack('<I',len(ir['instructions'])))
     for ins in ir['instructions']:
         packet.extend(struct.pack('<I',ins['offset_dword']))
-        text(ins['name'])
+        _append_text(packet, ins['name'])
         tokens=ins['tokens']
         raw=''.join(tokens)
         if len(raw)!=8*len(tokens):return None
