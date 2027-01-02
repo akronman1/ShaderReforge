@@ -192,8 +192,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/pipeline_bridge.py",
-      "sha256": "cf76e59d3809e5cb1020b71c66a4dd9d1e87918317af291513255be889eff4bc",
-      "size": 18293
+      "sha256": "9fcc027e6ad04412f77b54a6cda887f9b521a4170682a216a4010f7fa01e8a5c",
+      "size": 14699
     },
     {
       "path": "Assets/ShaderReforge/Core/pipeline_bridge.py.meta",

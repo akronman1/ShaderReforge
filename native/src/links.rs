@@ -100,42 +100,21 @@ impl Shader<'_> {
         let path = reference(&self.project.root, &info["file"]).map_err(|_| msg)?;
         self.project.host.call("interface", &json!([path, key]))
     }
-    pub fn domain(&self, si: usize, pi: usize, probe: bool, geometry: bool, tess: bool) -> R<V> {
-        let h = self.project.host;
-        let mut args = json!([self.key, si, pi, self.modern, probe]);
-        if self.modern && !geometry && !tess {
-            let pairs = h.call("pairs", &args)?;
-            let mut cache = HashMap::new();
-            let mut check_pair = |pair: &V| -> R<()> {
-                let (a, b) = (text(&pair[0]), text(&pair[1]));
-                for key in [a, b] {
-                    if !cache.contains_key(key) {
-                        cache.insert(
-                            key.to_owned(),
-                            self.interface(key, "projection DXBC unavailable")?,
-                        );
-                    }
-                }
-                let (v, f) = (&cache[a], &cache[b]);
-                need(
-                    text(&v["profile"]).starts_with("vs_")
-                        && text(&f["profile"]).starts_with("ps_"),
-                    "projection stage profile mismatch",
-                )?;
-                check(v, f, true, false, false, true)
-            };
-            for pair in list(&pairs["required"]) {
-                check_pair(pair)?
+    pub fn verify_pair(&self, a: &str, b: &str, cache: &mut HashMap<String, V>) -> R<()> {
+        for key in [a, b] {
+            if !cache.contains_key(key) {
+                cache.insert(
+                    key.to_owned(),
+                    self.interface(key, "projection DXBC unavailable")?,
+                );
             }
-            let mut accepted = vec![];
-            for pair in list(&pairs["optional"]) {
-                if check_pair(&pair[1]).is_ok() {
-                    accepted.push(&pair[0])
-                }
-            }
-            push(&mut args, json!(accepted));
         }
-        h.call("domain", &args)
+        let (v, f) = (&cache[a], &cache[b]);
+        need(
+            text(&v["profile"]).starts_with("vs_") && text(&f["profile"]).starts_with("ps_"),
+            "projection stage profile mismatch",
+        )?;
+        check(v, f, true, false, false, true)
     }
     pub fn link(
         &self,

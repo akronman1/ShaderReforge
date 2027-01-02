@@ -64,16 +64,7 @@ fn variants(md: &V, records: &[V]) -> R<V> {
             .push(json!({"platform":r["platform"],"sha256":r["sha256"],"format":r["format"]}));
     }
     for (si, pi, pass) in passes(md) {
-        let mut names = HashMap::new();
-        for pair in list(&pass["m_NameIndices"]) {
-            names.insert(
-                pair["second"].as_i64().ok_or("invalid name index")?,
-                text(&pair["first"]).to_owned(),
-            );
-        }
-        for (key, index) in entries(&pass["m_NameIndices"]) {
-            names.insert(index.as_i64().ok_or("invalid name index")?, key.clone());
-        }
+        let names = crate::reconstruct::names(pass)?;
         for (stage, prog) in entries(pass) {
             if prog.get("m_SubPrograms").is_none() {
                 continue;
@@ -88,24 +79,7 @@ fn variants(md: &V, records: &[V]) -> R<V> {
                     .get(&(bi, typ))
                     .map(Vec::as_slice)
                     .unwrap_or_default();
-                let mut kw = Vec::new();
-                let mut seen = HashSet::new();
-                for field in [
-                    "m_KeywordIndices",
-                    "m_GlobalKeywordIndices",
-                    "m_LocalKeywordIndices",
-                ] {
-                    for i in list(&sp[field]) {
-                        let name = i
-                            .as_i64()
-                            .and_then(|ix| names.get(&ix))
-                            .cloned()
-                            .unwrap_or_else(|| format!("#index:{i}"));
-                        if seen.insert(name.clone()) {
-                            kw.push(name)
-                        }
-                    }
-                }
+                let kw = crate::reconstruct::keywords(&names, sp);
                 let mut bindings = json!({});
                 for group in [
                     "m_TextureParams",
@@ -692,7 +666,7 @@ impl Session {
         write(&dir.join("variants.json"), &vv)?;
         fs::write(
             dir.join("reconstructed.shaderlab.txt"),
-            self.host.bytes("skeleton", &vv)?,
+            crate::reconstruct::skeleton(&md, &vv),
         )
         .map_err(err)?;
         let by_hash = &self.report["unique_programs"];

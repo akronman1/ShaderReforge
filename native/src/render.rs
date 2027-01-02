@@ -1,7 +1,7 @@
 //! Serialized ShaderLab render state.
 use crate::{assemble::ident, export::need, pipeline::*};
 use serde_json::{json, Value as V};
-pub(crate) fn grab(h: Bridge, pa: &V, empty: bool) -> R<Vec<String>> {
+pub(crate) fn grab(pa: &V, empty: bool) -> R<Vec<String>> {
     need(
         empty
             && pa["m_ProgramMask"].as_u64().unwrap_or(0) == 0
@@ -25,14 +25,13 @@ pub(crate) fn grab(h: Bridge, pa: &V, empty: bool) -> R<Vec<String>> {
         need(ident(n), format!("invalid resource name: {n}"))?;
         out.push(format!("   {}", json!(n)))
     }
-    let tags = |x: &V| h.call("tags", x.get("m_Tags").unwrap_or(&json!({})));
-    let a = tags(pa)?;
-    let b = tags(&pa["m_State"])?;
+    let a = crate::reconstruct::tags(&pa["m_Tags"]);
+    let b = crate::reconstruct::tags(&pa["m_State"]["m_Tags"]);
     need(
-        text(&a).is_empty() || text(&b).is_empty() || a == b,
+        a.as_str().is_empty() || b.as_str().is_empty() || a == b,
         "conflicting GrabPass tags",
     )?;
-    if let Some(t) = [text(&a), text(&b)].into_iter().find(|t| !t.is_empty()) {
+    if let Some(t) = [a.as_str(), b.as_str()].into_iter().find(|t| !t.is_empty()) {
         out.push(format!("   {t}"))
     }
     out.push("  }".into());

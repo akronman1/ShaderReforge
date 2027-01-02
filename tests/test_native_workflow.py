@@ -16,6 +16,23 @@ import shader_decompiler
 
 
 class LayoutTests(unittest.TestCase):
+    def test_native_lighting_profiles_match_reference(self):
+        import variant_export as ve
+        path = Path(__file__).resolve().parents[1] / 'native/src/lighting_profiles.json'
+        profiles = json.loads(path.read_bytes())
+        qualified = [
+            dict(mode=m, pragma=p, keys=sorted(u), skip=sorted(skip),
+                 rows=sorted(sorted(row) for row in states))
+            for m, p, u, skip, states in ve.LIGHTING_PROFILES
+        ]
+        self.assertEqual(profiles['qualified'], qualified)
+        for profile in profiles['legacy']:
+            with self.subTest(pragma=profile['pragma']):
+                rows = {frozenset(row) for row in profile['rows']}
+                pa = {'m_State': {'m_Tags': {'tags': {'LightMode': profile['mode']}}}}
+                fixed, groups = ve.native_domain(pa, rows, {})
+                self.assertEqual(ve.expanded_domain(fixed, groups), rows)
+
     def test_native_unity_layouts_match_reference(self):
         source = Path(__file__).resolve().parents[1] / 'native/src/unity_layouts.json'
         tables = json.loads(source.read_bytes())

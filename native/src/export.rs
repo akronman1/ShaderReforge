@@ -437,11 +437,7 @@ impl Shader<'_> {
             {
                 self.fallbacks.push(reference.to_string());
                 "recovered_observed_only"
-            } else if qualified
-                && sparse
-                && !use_pass
-                && list(&p.inventory["engines"]).contains(&json!(target))
-            {
+            } else if qualified && sparse && !use_pass && crate::dependency_graph::engine(target) {
                 resolved = target.into();
                 "research_engine_reference"
             } else if use_pass && p.pass_ok(key, row, &pass, false)? {
@@ -454,8 +450,15 @@ impl Shader<'_> {
             }
             json!({"kind":kind,"original":reference,"resolved":resolved,"source":source})
         } else {
-            p.host
-                .call("builtin", &json!([reference, kind, qualified]))?
+            crate::dependency_graph::builtin(
+                reference,
+                kind,
+                target,
+                &pass,
+                qualified,
+                sparse,
+                &p.inventory["runtime"],
+            )?
         };
         if kind == "Dependency" && self.diagnostic["slot"].is_string() {
             edge["slot"] = self.diagnostic["slot"].clone()
@@ -556,71 +559,68 @@ impl Shader<'_> {
         let src = self.project.root.join(self.key);
         let blocked = item["status"] == "BLOCKED";
         let domains = blocked && text(&item["reason"]).contains("keyword domain");
-        let payload = self
-            .project
-            .host
-            .call("metadata", &json!([self.md, self.vv, domains]));
-        match payload {
-            Ok(meta) if self.vv.is_array() => {
-                write(&dir.join("variants.json"), &self.vv)?;
-                fs::write(dir.join("reconstructed.shaderlab.txt"), text(&meta[0])).map_err(err)?;
-                if blocked {
-                    let mut stages: Vec<V> = Vec::new();
-                    for v in list(&self.vv) {
-                        if matches!(text(&v["stage"]), "progVertex" | "progFragment") {
-                            continue;
-                        }
-                        let i=stages.iter().position(|g|g["stage"]==v["stage"]&&g["subshader"]==v["subshader"]&&g["pass"]==v["pass"]).unwrap_or_else(||{
+        if self.vv.is_array() {
+            let meta = crate::reconstruct::skeleton(&self.md, &self.vv);
+            write(&dir.join("variants.json"), &self.vv)?;
+            fs::write(dir.join("reconstructed.shaderlab.txt"), meta).map_err(err)?;
+            if blocked {
+                let inspection = if domains {
+                    crate::variant_export::inspect(&self.md["m_ParsedForm"], &self.vv)
+                } else {
+                    V::Null
+                };
+                let mut stages: Vec<V> = Vec::new();
+                for v in list(&self.vv) {
+                    if matches!(text(&v["stage"]), "progVertex" | "progFragment") {
+                        continue;
+                    }
+                    let i=stages.iter().position(|g|g["stage"]==v["stage"]&&g["subshader"]==v["subshader"]&&g["pass"]==v["pass"]).unwrap_or_else(||{
  stages.push(json!({"stage":v["stage"],"subshader":v["subshader"],"pass":v["pass"],"variants":[]}));stages.len()-1});
-                        let programs:Vec<_>=list(&v["candidates"]).iter().map(|c|{
+                    let programs:Vec<_>=list(&v["candidates"]).iter().map(|c|{
  let info=&self.project.report["unique_programs"][text(&c["sha256"])];
  json!({"sha256":c["sha256"],"profile":info["profile"],"ir_status":info["ir_status"]})
  }).collect();
-                        push(
-                            &mut stages[i]["variants"],
-                            json!({"keywords":v["keywords_from_pass"],"binding_status":v["binding_status"],"programs":programs}),
-                        );
-                    }
-                    if !stages.is_empty() {
-                        write(
-                            &dir.join("ExtraStages.json"),
-                            &json!({"scope":"Inventory of extra stages; standalone geometry lift is experimental, hull/domain not reconstructed","stages":stages}),
-                        )?
+                    push(
+                        &mut stages[i]["variants"],
+                        json!({"keywords":v["keywords_from_pass"],"binding_status":v["binding_status"],"programs":programs}),
+                    );
+                }
+                if !stages.is_empty() {
+                    write(
+                        &dir.join("ExtraStages.json"),
+                        &json!({"scope":"Inventory of extra stages; standalone geometry lift is experimental, hull/domain not reconstructed","stages":stages}),
+                    )?
+                }
+                if domains {
+                    write(&dir.join("VariantDomain.json"), &inspection)?
+                }
+                if let Some(d) = self.results.diagnostics.last_mut() {
+                    if d["reason"] == "extra GPU stage" {
+                        d["extraStageEvidence"] = V::Array(
+                            stages
+                                .into_iter()
+                                .filter(|v| {
+                                    v["subshader"] == d["subshader"] && v["pass"] == d["passIndex"]
+                                })
+                                .collect(),
+                        )
                     }
                     if domains {
-                        write(&dir.join("VariantDomain.json"), &meta[1])?
-                    }
-                    if let Some(d) = self.results.diagnostics.last_mut() {
-                        if d["reason"] == "extra GPU stage" {
-                            d["extraStageEvidence"] = V::Array(
-                                stages
-                                    .into_iter()
-                                    .filter(|v| {
-                                        v["subshader"] == d["subshader"]
-                                            && v["pass"] == d["passIndex"]
-                                    })
-                                    .collect(),
-                            )
-                        }
-                        if domains {
-                            d["domainEvidence"] = V::Array(
-                                list(&meta[1]["passes"])
-                                    .iter()
-                                    .filter(|v| {
-                                        v["subshader"] == d["subshader"]
-                                            && v["pass"] == d["passIndex"]
-                                    })
-                                    .cloned()
-                                    .collect(),
-                            )
-                        }
+                        d["domainEvidence"] = V::Array(
+                            list(&inspection["passes"])
+                                .iter()
+                                .filter(|v| {
+                                    v["subshader"] == d["subshader"] && v["pass"] == d["passIndex"]
+                                })
+                                .cloned()
+                                .collect(),
+                        )
                     }
                 }
             }
-            _ => {
-                for file in ["variants.json", "reconstructed.shaderlab.txt"] {
-                    fs::copy(src.join(file), dir.join(file)).map_err(err)?;
-                }
+        } else {
+            for file in ["variants.json", "reconstructed.shaderlab.txt"] {
+                fs::copy(src.join(file), dir.join(file)).map_err(err)?;
             }
         }
         fs::copy(src.join("metadata.json"), dir.join("metadata.json")).map_err(err)?;
@@ -693,6 +693,11 @@ pub(crate) fn run(host: Bridge, opts: V) -> R<V> {
         &json!({"namespace":namespace,"target":target,"stage":staged,
             "input_sha256":sha, "shaders":report["shaders"],
             "catalog":report.get("shader_catalog").unwrap_or(&report["shaders"])}),
+    )?;
+    inventory["names"] = crate::dependency_graph::names(
+        &namespace,
+        report.get("shader_catalog").unwrap_or(&report["shaders"]),
+        &inventory["folded"],
     )?;
     let mut by_key = HashMap::new();
     let mut ids = HashSet::new();

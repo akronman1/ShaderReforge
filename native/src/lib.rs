@@ -1,5 +1,6 @@
 //! Windows x64 compute routines and file-based analysis/export pipelines.
 mod assemble;
+mod dependency_graph;
 mod dxbc;
 mod export;
 mod gpu_programs;
@@ -12,11 +13,13 @@ mod pipeline;
 mod pool;
 mod program;
 mod project_export;
+mod reconstruct;
 mod render;
 mod shader_decompiler;
 mod stage;
 mod transform;
 mod unity_reader;
+mod variant_export;
 mod variants;
 use std::slice;
 

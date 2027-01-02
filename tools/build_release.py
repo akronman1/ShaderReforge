@@ -92,7 +92,7 @@ def main():
     source=dist/(name+'_Source.zip')
     documents=[*root.glob('*.md'),*root.glob('docs/**/*.md'),*root.glob('docs/**/*.json')]
     extra=[*documents,root/'native/Cargo.toml',root/'native/Cargo.lock',*root.glob('native/src/**/*.rs'),
-           root/'native/src/unity_layouts.json',
+           root/'native/src/unity_layouts.json',root/'native/src/lighting_profiles.json',
            root/'LICENSE',root/'.gitignore',root/'PACKAGE_MANIFEST.json',
            *root.glob('tests/*.py'),*root.glob('tools/*.py'),*root.glob('tools/*.cs'),*root.glob('tools/*.txt'),
            root/'tools/Probe.compute',root/'tools/Test.shader',root/'tools/Properties.shader',root/'tools/Scopes.shader']

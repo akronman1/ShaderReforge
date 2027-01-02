@@ -158,9 +158,6 @@ class Analysis:
         if op == 'modern':
             from modern_bindings import build
             return plain(build(self.obj,a['entries'],self.out,a['unity'],a['platform'],probe_source=a['probe']))
-        if op == 'skeleton':
-            from reconstruct import skeleton
-            return skeleton(self.obj,a).encode()
         if op == 'ir':
             from lift2 import lift
             from lift import Unsupported
@@ -212,18 +209,12 @@ class Export:
     def __init__(self,options):
         self.root=Path(options['root'])
         self.project=Path(options['project'])
-        self.sparse=options['sparse']
         self.ir=lru_cache(maxsize=128)(_verified_ir)
         self.probe=options['probe']
-        self.compatibility=options['compatibility']
-        self.contexts={}
-        self.pending={}
 
     def __call__(self,op,a):
         from export_store import plain_path,published_shaders,shader_declarations,check_shader_names
-        from dependency_graph import recovered_names,DependencyGraph,ENGINE_TARGETS
-        from reconstruct import quote,prop,tags,state,skeleton,repair_variant_keywords
-        from variant_export import inspect_domain
+        from selection import RUNTIME_BUILTINS,PARTICLE_ALIASES
         from modern_bindings import build
         if op=='inventory':
             from sampler_calibration import installed_calibration,SOURCE_VERSION
@@ -248,51 +239,26 @@ class Export:
                 if not folder or folder in folders:
                     raise ValueError('duplicate shader export folder: '+k)
                 folders[folder]=k
-            names=recovered_names(a['namespace'],a['catalog'])
-            return dict(engines=sorted(ENGINE_TARGETS),names=names,existing={folders[k]:[row,str(file)] for k,(row,file) in existing.items() if k in folders},
+            folded=[s['name'].casefold() for s in a['catalog']]
+            return dict(runtime=sorted(RUNTIME_BUILTINS | PARTICLE_ALIASES),folded=folded,existing={folders[k]:[row,str(file)] for k,(row,file) in existing.items() if k in folders},
                 explicit=sorted(EXPLICIT_GS_INIT_SHA256),fp64=QUALIFIED_FP64_SHA256)
         if op=='check_names':
-            check_shader_names(self.project/'Assets',[quote(n)[1:-1] for n in a])
+            check_shader_names(self.project/'Assets',[json.dumps(n,ensure_ascii=False)[1:-1] for n in a])
             return None
         if op=='existing':
             name,passes=shader_declarations(Path(a),passes=True)
             return [name,sorted(passes)]
-        if op=='builtin':
-            ref,kind,qualified=a
-            graph=DependencyGraph('',[],None,names={})
-            graph.resolve('',ref,kind,None,modern=qualified,engine=qualified and self.sparse)
-            return graph.edges[''][-1]
         if op=='modern':
             folder,unity,target=a
             base=self.root/folder
             md=json.loads((base/'metadata.json').read_bytes())
             return build(md,json.loads((base/'program_index.json').read_bytes()),self.root,unity,target,probe_source=self.probe)
-        if op=='repair':
-            return repair_variant_keywords(a[0],a[1])
-        if op=='metadata':
-            md,rows,domains=a
-            return [skeleton(md,rows),inspect_domain(md['m_ParsedForm'],rows) if domains else None]
         if op=='inspect':
             from dxbc import analyze
             return analyze(Path(a).read_bytes())
-        if op=='property':
-            return prop(a[0],modern=a[1])
-        if op=='tags':
-            return tags(a)
-        if op=='state':
-            return [x for x in state(a) if not x.startswith('//')]
         return self.stage(op,a)
 
     def stage(self,op,a):
-        import variant_export as ve
-        if op=='release':
-            self.contexts.pop(a,None)
-            self.pending.pop(a,None)
-            return
-        if op=='prepare':
-            key,parsed,vv,modern=a
-            self.contexts[key]=(parsed,vv)
-            return
         if op=='factor':
             import native_bridge
             return native_bridge.factor_sections(*a)
@@ -350,38 +316,6 @@ class Export:
         if op=='geometry':
             from lift2 import lift
             return lift(self.ir(*a[:2]),**{'system_only_gs' if a[2] else 'no_emit_gs':True})
-        key,si,pi,is_modern,source_probe=a[:5]
-        parsed,vv=self.contexts[key]
-        pa=parsed['m_SubShaders'][si]['m_Passes'][pi]
-        if op in ('pairs','domain'):
-            if len(a)==5:
-                variants=[v for v in vv if v['subshader']==si and v['pass']==pi]
-                projection=[]
-                domain,fixed,groups=ve.plan(pa,variants,self.sparse,True,qualified_shortcuts=not self.compatibility,
-                    experimental_local_flags=is_modern,projection_records=projection if is_modern else None)
-                reused={}
-                if op=='pairs':
-                    if projection and not source_probe and self.sparse and not self.compatibility:
-                        reused=ve.orl_vertexlight_pairs(parsed,pa,variants,domain,projection[0])
-                    self.pending[key]=(domain,fixed,groups,projection,reused)
-                    def hashes(stages):
-                        return [v['candidates'][0]['sha256'] for v in stages]
-                    return dict(required=[hashes(stages) for stages in domain.values()],
-                                optional=[[sorted(k),hashes(stages)] for k,stages in reused.items()])
-            else:
-                domain,fixed,groups,projection,possible=self.pending.pop(key)
-                reused={frozenset(k):possible[frozenset(k)] for k in a[5]}
-                domain.update(reused)
-            dynamic=set().union(*domain)-fixed
-            missing=ve.expanded_domain(fixed,groups)-set(domain) if self.sparse else set()
-            fog,aliases=ve.fog_snapshot(pa['m_State'],dynamic)
-            index={id(v):i for i,v in enumerate(vv)}
-            def idx(v):
-                return index[id(v)] if id(v) in index else vv.index(v)
-            rows=[[sorted(k),[idx(v) for v in vs],k in reused,ve.condition(k,dynamic,aliases) if len(domain)>1 else ''] for k,vs in sorted(domain.items(),key=lambda x:sorted(x[0]))]
-            return dict(rows=rows,groups=[[scope,[sorted(x) for x in choices]] for scope,choices in groups],
-                dynamic=sorted(dynamic),missing=sorted(sorted(x) for x in missing),projection=projection,
-                linked=ve.coupled_keywords(domain) if is_modern else [],fog=fog,pragmas=ve.directives(fixed,groups))
         raise ValueError('unknown export adapter '+op)
 
 def export_project(root,project,sparse,output_parent,compatibility,modern,probe,workers):

@@ -26,12 +26,6 @@ fn record(si: usize, pi: usize, model: V, q: &str) -> V {
 }
 impl Shader<'_> {
     pub(crate) fn assemble(&mut self) -> R<String> {
-        let result = self.shader();
-        self.project.host.call("release", &json!(self.key))?;
-        result
-    }
-    fn shader(&mut self) -> R<String> {
-        let h = self.project.host;
         self.diagnostic = json!({"phase":"metadata"});
         let parsed = self
             .md
@@ -71,8 +65,7 @@ impl Shader<'_> {
             }
             self.models.push(rec);
         }
-        self.vv = h.call("repair", &json!([parsed, self.vv]))?;
-        h.call("prepare", &json!([self.key, parsed, self.vv, self.modern]))?;
+        crate::reconstruct::repair(&parsed, &mut self.vv)?;
         let deps = &parsed["m_Dependencies"];
         if !deps.is_null() && deps != &json!([]) {
             self.diagnostic = json!({"phase":"dependencies"});
@@ -118,9 +111,9 @@ impl Shader<'_> {
             .as_array()
             .ok_or("missing shader properties")?
         {
-            let s = h.call("property", &json!([prop, self.modern]))?;
-            need(!text(&s).starts_with("//"), "unsupported property")?;
-            lines.push(format!("  {}", text(&s)));
+            let s = crate::reconstruct::property(prop, self.modern);
+            need(!s.starts_with("//"), "unsupported property")?;
+            lines.push(format!("  {s}"));
         }
         lines.push(" }".into());
         let mut passed = 0;
@@ -128,7 +121,7 @@ impl Shader<'_> {
         for (si, sub) in list(&parsed["m_SubShaders"]).iter().enumerate() {
             lines.extend([
                 " SubShader {".into(),
-                format!("  {}", text(&h.call("tags", &sub["m_Tags"])?)),
+                format!("  {}", crate::reconstruct::tags(&sub["m_Tags"])),
                 format!("  LOD {}", sub["m_LOD"]),
             ]);
             let passes = list(&sub["m_Passes"]);
@@ -141,7 +134,7 @@ impl Shader<'_> {
                 let use_name = text(&pa["m_UseName"]);
                 match pa["m_Type"].as_i64().unwrap_or(0) {
                     2 => {
-                        lines.extend(crate::render::grab(h, pa, variants.is_empty())?);
+                        lines.extend(crate::render::grab(pa, variants.is_empty())?);
                         continue;
                     }
                     1 => {
@@ -513,11 +506,12 @@ impl Shader<'_> {
         if !name.is_empty() {
             lines.push(format!("   Name {}", json!(name)))
         }
-        lines.push(format!(
-            "   {}",
-            text(&h.call("tags", st.get("m_Tags").unwrap_or(&json!({})))?)
-        ));
-        indent(lines, &h.call("state", st)?);
+        lines.push(format!("   {}", crate::reconstruct::tags(&st["m_Tags"])));
+        lines.extend(
+            crate::reconstruct::state(st)
+                .into_iter()
+                .map(|x| format!("   {x}")),
+        );
         indent(lines, &stencil);
         indent(
             lines,
