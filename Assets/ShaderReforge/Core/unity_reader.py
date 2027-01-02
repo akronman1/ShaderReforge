@@ -188,6 +188,168 @@ if _UNITY:
     _UNITY.restype = _ct.c_int
 
 
+_reader_open = getattr(_NATIVE, 'sr_reader_open_v1', None)
+_reader = getattr(_NATIVE, 'sr_reader_v1', None)
+if _reader and _reader_open:
+    import threading
+    _RECEIVE = _ct.CFUNCTYPE(_ct.c_int, *([_ct.c_void_p, _ct.c_size_t] * 3))
+    _reader_open.argtypes = [_ct.c_char_p, _ct.c_size_t, _SEND]
+    _reader_open.restype = _ct.c_void_p
+    _reader.argtypes = [_ct.c_void_p, _ct.c_uint32, _ct.c_size_t, _ct.c_size_t,
+                        _ct.c_size_t, _SEND, _RECEIVE]
+    _reader.restype = _ct.c_int
+
+
+def _stream_enabled():
+    return (_reader and _reader_open and MAX_BLOCK == 256*1024**2
+            and MAX_BYTES == 2*1024**3 and MAX_TREE_NODES == 200_000
+            and MAX_OBJECTS == 500_000 and MAX_VALUE_DEPTH == 96
+            and os.getenv('SHADERREFORGE_PARALLEL','auto').lower() in ('rust','auto'))
+
+
+class _NativeNode:
+    def __init__(self, read, index, length):
+        self.read, self.index, self.length = read, index, length
+
+    def __len__(self):
+        return self.length
+
+    def __getitem__(self, key):
+        if not isinstance(key, slice) or key.step not in (None, 1):
+            raise ValueError('unsupported node access')
+        start, stop, _ = key.indices(self.length)
+        return self.read(1, self.index, start, max(0, stop-start))
+
+
+@contextmanager
+def _native_stream(path, diagnostics=False, limit=MAX_BYTES, legacy=False, **options):
+    payload = json.dumps(dict(path=str(Path(path).absolute()), limit=limit, legacy=legacy,
+                              **options), ensure_ascii=False, separators=(',', ':')).encode()
+    lock = threading.Lock()
+    responses, errors = [], []
+
+    @_SEND
+    def accept(ptr, size):
+        try:
+            responses.append(_ct.string_at(ptr, size))
+            return 1
+        except BaseException as ex:
+            errors.append(ex)
+            return 0
+
+    def call(op, index=0, start=0, size=0, probe=None, receive=None):
+        with lock:
+            if not handle:
+                raise ValueError('closed native reader')
+            responses.clear()
+            status = _reader(handle, op, index, start, size, probe or accept,
+                             receive or _RECEIVE())
+            if errors:
+                raise errors.pop()
+            if status < 0:
+                raise ValueError(responses.pop().decode('utf8','replace') if responses
+                                 else 'native reader failed')
+            return responses.pop() if responses else status
+
+    handle = _reader_open(payload, len(payload), accept)
+    if not handle:
+        if errors:
+            raise errors.pop()
+        raise ValueError(responses.pop().decode('utf8','replace') if responses
+                         else 'cannot open native input')
+    try:
+        info, nodes = json.loads(responses.pop())
+        files = [(name, flags, _NativeNode(call, i, length))
+                 for i, (name, flags, length) in enumerate(nodes)]
+        yield info, files, call
+        if diagnostics and info['format'] == 'UnityFS':
+            print(call(4).decode(), flush=True)
+    finally:
+        with lock:
+            _reader(handle, 0, 0, 0, 0, accept, _RECEIVE())
+            handle = None
+
+
+def _native_rows(path, shader_filter, compute, materials, schemas, on_node, policy):
+    options = dict(common=COMMON, compute=bool(compute), materials=bool(materials),
+                   filter=shader_filter is not None or policy is not None, selection=policy, schemas=[
+                       (key, row['tree']) for key, row in schemas.rows.items()
+                   ] if schemas else [])
+    result, errors = [], []
+    progress = os.getenv('SR_PROGRESS')
+    reason = None
+
+    @_SEND
+    def probe(ptr, size):
+        nonlocal reason
+        try:
+            reason = shader_filter(_ct.string_at(ptr, size).decode())
+            return int(bool(reason))
+        except BaseException as ex:
+            errors.append(ex)
+            return -1
+
+    @_RECEIVE
+    def receive(meta, length, packet, size, data, extent):
+        try:
+            pid, cl, unity, platform, le, name, error, current, total, exclusion = json.loads(
+                _ct.string_at(meta, length))
+            if progress and cl == 48:
+                print('SR_READ', current, total, flush=True)
+            obj = None
+            if errors and isinstance(errors[-1], Exception):
+                error = str(errors.pop())
+            if name is not None:
+                obj = NameFilteredShader(name, exclusion if policy is not None else reason)
+            elif not error:
+                # The borrowed data is valid only inside this callback. Copy
+                # referenced byte ranges, never the entire compressed object.
+                view = memoryview((_ct.c_ubyte * extent).from_address(data)).cast('B')
+                try:
+                    obj = _resolve_packet(Reader(_ct.string_at(packet, size), '<'),
+                                          view, '<' if le else '>')
+                except Exception as ex:
+                    error = str(ex)
+            result.append((filename, pid, cl, unity, platform, obj, error))
+            return 1
+        except BaseException as ex:
+            errors.append(ex)
+            return 0
+
+    with _native_stream(path, diagnostics=True, **options) as (_, files, call):
+        for i, (filename, flags, node) in enumerate(files):
+            if on_node is not None:
+                on_node(filename, flags, len(node))
+            if not flags & 4:
+                continue
+            try:
+                call(2, i)
+            except ValueError as ex:
+                yield filename, 0, 0, '', None, None, str(ex)
+                continue
+            while True:
+                status = call(3, probe=probe, receive=receive)
+                if errors:
+                    raise errors.pop()
+                if not status:
+                    break
+                yield result.pop()
+
+
+def _resolve_packet(packet, data, endian):
+    end = packet.u32()
+    refs = struct.iter_unpack('<BII', memoryview(packet.data)[end:])
+
+    def resolve(_):
+        kind, start, length = next(refs)
+        if kind in (ord('f'), ord('d')):
+            return struct.unpack_from(endian+chr(kind), data, start)[0]
+        raw = bytes(data[start:start+length])
+        return raw.decode('utf-8', 'replace') if kind == ord('s') else raw
+
+    return json.loads(packet.data[4:end], parse_constant=resolve)
+
+
 def _unity_packet(op, data, args):
     packet = None
     errors = []
@@ -256,6 +418,12 @@ def _directory(data, start, end, limit):
 @contextmanager
 def bundle_index(path, diagnostics=False, memory_limit=MAX_BYTES):
     """Memory map compressed input, decompress only blocks intersecting requested ranges."""
+    if _stream_enabled() and isinstance(memory_limit, int) and 0 <= memory_limit <= MAX_BYTES:
+        with _native_stream(path, diagnostics, memory_limit) as (info, files, _):
+            if info['format'] != 'UnityFS':
+                raise ValueError('expected UnityFS bundle')
+            yield info, files
+        return
     import mmap, bisect, tempfile
     from functools import lru_cache
     size=Path(path).stat().st_size
@@ -333,6 +501,10 @@ def sniff(path):
 
 @contextmanager
 def input_files(path,diagnostics=False):
+    if _stream_enabled():
+        with _native_stream(path, diagnostics) as (info, files, _):
+            yield info, files
+        return
     kind=sniff(path)
     if kind=='UnityFS':
         with bundle_index(path,diagnostics=diagnostics) as contents:
@@ -453,19 +625,7 @@ def _whole_value(reader, tree):
             data = reader.data[:]
             packet = _unity_packet(3, data, bytes([reader.endian == '>']) + plan)
             if packet:
-                end = packet.u32()
-                # Only bare NaN tokens refer to slices. Strings (including
-                # literal "NaN") never enter the JSON stream as raw input.
-                refs = struct.iter_unpack('<BII', memoryview(packet.data)[end:])
-
-                def resolve(_):
-                    kind, start, length = next(refs)
-                    if kind in (ord('f'), ord('d')):
-                        return struct.unpack_from(reader.endian+chr(kind), data, start)[0]
-                    raw = data[start:start+length]
-                    return raw.decode('utf-8', 'replace') if kind == ord('s') else raw
-
-                result = json.loads(packet.data[4:end], parse_constant=resolve)
+                result = _resolve_packet(packet, data, reader.endian)
                 reader.pos = size
                 return result
             del data
@@ -657,7 +817,17 @@ class SchemaRegistry:
     def load(cls,path):
         p=Path(path)
         if p.stat().st_size>64*1024**2:raise ValueError('schema registry exceeds 64 MiB')
-        raw=json.loads(p.read_text(encoding='utf-8'));obj=cls()
+        data=p.read_bytes()
+        obj=cls()
+        if _stream_enabled():
+            packet=_unity_packet(4, data, b'')
+            if packet:
+                raw=json.loads(packet.data)
+                obj.conflicts={tuple(key) for key in raw.get('conflicts', [])}
+                obj.rows={tuple(row['key']):dict(tree=cls.canonical(row['tree']), origin=row.get('origin'))
+                          for row in raw['schemas']}
+                return obj
+        raw=json.loads(data.decode('utf-8'))
         if raw.get('version')!=1 or not isinstance(raw.get('schemas'),list) or len(raw['schemas'])>4096:raise ValueError('invalid schema registry')
         for row in raw['schemas']:
             k=tuple(row['key'])
@@ -805,7 +975,13 @@ class NameFilteredShader:
         self.name,self.reason=name,reason
 
 
-def native_objects(path, *, shader_filter=None, include_compute=False, include_materials=True, schemas=None, on_node=None):
+def native_objects(path, *, shader_filter=None, selection_policy=None, include_compute=False, include_materials=True, schemas=None, on_node=None):
+    if _stream_enabled() and (schemas is None or isinstance(schemas, SchemaRegistry)):
+        yield from _native_rows(path, shader_filter, include_compute, include_materials, schemas, on_node, selection_policy)
+        return
+    if selection_policy is not None:
+        from selection import selection_reason
+        shader_filter = lambda name: selection_reason(name, **selection_policy)
     with input_files(path,diagnostics=True) as (_,files):
         for filename,flag,data in files:
             if on_node is not None:on_node(filename,flag,len(data))
@@ -876,6 +1052,10 @@ def fallback_files(path):
     kind=sniff(path)
     if not 0<Path(path).stat().st_size<=MAX_BLOCK:
         raise ValueError('UnityPy fallback input exceeds 256 MiB')
+    if _stream_enabled():
+        with _native_stream(path, limit=MAX_BLOCK, legacy=True) as (info, files, _):
+            yield info, files
+        return
     if kind=='UnityFS':
         with bundle_index(path,memory_limit=MAX_BLOCK) as files:yield files
     elif kind in ('UnityRaw','UnityWeb'):

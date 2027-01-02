@@ -5,7 +5,6 @@ import json
 import math
 import os
 from pathlib import Path
-import struct
 import subprocess
 from unity_reader import _NATIVE
 
@@ -13,6 +12,9 @@ _reply = c.CFUNCTYPE(None, c.c_void_p, c.c_char_p, c.c_size_t)
 _host = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_size_t, c.c_void_p, _reply)
 _send = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_size_t)
 _pipeline = getattr(_NATIVE, 'sr_pipeline_v1', None)
+# Older DLLs still request Python binding and tessellation callbacks.
+if not hasattr(_NATIVE, 'sr_reader_v1'):
+    _pipeline = None
 if _pipeline:
     _pipeline.argtypes = [c.c_uint32, c.c_char_p, c.c_size_t, _host, _send]
     _pipeline.restype = c.c_int
@@ -94,8 +96,6 @@ class Analysis:
 
     def __call__(self,op,a):
         from unity_reader import SchemaRegistry, native_objects, unitypy_objects, NameFilteredShader
-        from selection import selection_reason
-        from gpu_programs import program_blobs, unpack_program, classify, SegmentBudget
         from dxbc import analyze
         if op == 'open':
             self.schemas = SchemaRegistry.load(a) if a else None
@@ -105,9 +105,10 @@ class Analysis:
                 self.objects.close()
             if self.args.reader == 'native':
                 self.objects = native_objects(self.src, schemas=self.schemas,
-                    include_compute=a['compute'], shader_filter=(
-                     lambda n:selection_reason(n,self.args.include_known,self.args.include_postprocessing)
-                     ) if a['filter'] else None)
+                    include_compute=a['compute'], selection_policy=dict(
+                        include_known=self.args.include_known,
+                        include_postprocessing=self.args.include_postprocessing
+                    ) if a['filter'] else None)
             else:
                 self.objects = unitypy_objects(self.src,include_compute=a['compute'])
             return None
@@ -132,32 +133,15 @@ class Analysis:
                         for item in kernel.get('uniqueVariants',[]):
                             item.pop('code',None)
             return plain({k:v for k,v in self.obj.items() if k!='compressedBlob'})
-        if op == 'selection':
-            return selection_reason(a,self.args.include_known,self.args.include_postprocessing,self.args.shader_name)
         if op == 'compute':
             from gpu_extract import extract_compute
             return extract_compute(self.obj,self.out/a[0],self.out,a[1])
-        if op == 'segments':
-            self.budget = SegmentBudget()
-            return None
-        if op == 'slot':
-            self.records = iter(program_blobs(self.obj,a[0],(a[1],),budget=self.budget))
-            return None
-        if op == 'record':
-            item = next(self.records,None)
-            if item is None:
-                return b''
-            slot,index,seg,raw = item
-            self.last_record = raw
-            return struct.pack('<III',slot,index,seg)+raw
-        if op == 'fallback_record':
-            raw = self.last_record if a is None else bytes.fromhex(a)
-            header,code = unpack_program(raw)
-            fmt,data,prefix = classify(code,header['gpu_program_type'])
-            return [header,fmt,prefix,len(data)]
-        if op == 'modern':
-            from modern_bindings import build
-            return plain(build(self.obj,a['entries'],self.out,a['unity'],a['platform'],probe_source=a['probe']))
+        if op == 'shader_blob':
+            from unity_reader import MAX_BLOCK
+            payload = self.obj.pop('compressedBlob', b'')
+            if len(payload) > MAX_BLOCK:
+                raise ValueError('compressed shader blob size limit')
+            return bytes(payload)
         if op == 'ir':
             from lift2 import lift
             from lift import Unsupported
@@ -210,16 +194,11 @@ class Export:
         self.root=Path(options['root'])
         self.project=Path(options['project'])
         self.ir=lru_cache(maxsize=128)(_verified_ir)
-        self.probe=options['probe']
 
     def __call__(self,op,a):
         from export_store import plain_path,published_shaders,shader_declarations,check_shader_names
-        from selection import RUNTIME_BUILTINS,PARTICLE_ALIASES
-        from modern_bindings import build
         if op=='inventory':
-            from sampler_calibration import installed_calibration,SOURCE_VERSION
             from compiler_compatibility import EXPLICIT_GS_INIT_SHA256,QUALIFIED_FP64_SHA256
-            self.calibration=installed_calibration() if any(s.get('unity_version')==SOURCE_VERSION for s in a['shaders']) else None
             target=Path(a['target'])
             plain_path(target.parent)
             plain_path(target)
@@ -240,7 +219,7 @@ class Export:
                     raise ValueError('duplicate shader export folder: '+k)
                 folders[folder]=k
             folded=[s['name'].casefold() for s in a['catalog']]
-            return dict(runtime=sorted(RUNTIME_BUILTINS | PARTICLE_ALIASES),folded=folded,existing={folders[k]:[row,str(file)] for k,(row,file) in existing.items() if k in folders},
+            return dict(folded=folded,existing={folders[k]:[row,str(file)] for k,(row,file) in existing.items() if k in folders},
                 explicit=sorted(EXPLICIT_GS_INIT_SHA256),fp64=QUALIFIED_FP64_SHA256)
         if op=='check_names':
             check_shader_names(self.project/'Assets',[json.dumps(n,ensure_ascii=False)[1:-1] for n in a])
@@ -248,11 +227,6 @@ class Export:
         if op=='existing':
             name,passes=shader_declarations(Path(a),passes=True)
             return [name,sorted(passes)]
-        if op=='modern':
-            folder,unity,target=a
-            base=self.root/folder
-            md=json.loads((base/'metadata.json').read_bytes())
-            return build(md,json.loads((base/'program_index.json').read_bytes()),self.root,unity,target,probe_source=self.probe)
         if op=='inspect':
             from dxbc import analyze
             return analyze(Path(a).read_bytes())
@@ -266,16 +240,6 @@ class Export:
             from lift2 import lift
             from dxbc import analyze
             return lift(analyze(Path(a[0]).read_bytes()),explicit_gs_init=a[1],research_fp64=a[2])
-        if op=='lower':
-            from switch_lowering import lower_terminal_switches
-            return lower_terminal_switches(a)
-        if op=='inline':
-            from sampler_research import inline_bindings
-            from sampler_calibration import SOURCE_VERSION
-            path,key,states,bindings,version,modern=a
-            calibration=self.calibration if version==SOURCE_VERSION else None
-            slots=inline_bindings(Path(path),key,states,bindings,calibration=calibration,modern=modern)
-            return dict(slots=slots,calibration=self.calibration and self.calibration['inputSha256'])
         if op=='operands':
             from dxbc import analyze
             from lift2 import operand,swizzle
@@ -306,13 +270,11 @@ class Export:
             outputs=full_precision_signature(sig,'OSGN','OSG1','OSG5' if ir['profile'].startswith('gs_') else None)
             instructions=ir['instructions']
             ret=inputs==[] and outputs==[] and [i['name'] for i in instructions if i['name']!='dcl_global_flags']==['ret'] and all(i['name']!='dcl_global_flags' or i['tokens'] in (['0100086a'],['0100006a']) for i in instructions)
-            return dict(path=a[0],profile=ir['profile'],input=inputs,output=outputs,ret=ret,
+            extra={}
+            if ir['profile'] in ('hs_5_0','ds_5_0'):
+                extra.update(instructions=instructions,patch=full_precision_signature(sig,'PCSG','PSG1'))
+            return dict(**extra,path=a[0],profile=ir['profile'],input=inputs,output=outputs,ret=ret,
                         empty=all(i['name'].startswith('dcl_') or i['name']=='ret' for i in instructions))
-        if op=='tess':
-            from tess_research import hull_program,domain_program,signature_key,patch_signature
-            hs,ds=self.ir(*a[:2]),self.ir(*a[2:])
-            return [[signature_key(x) for x in patch_signature(hs,True)],
-                    [signature_key(x) for x in patch_signature(ds,True)],hull_program(hs),domain_program(ds)]
         if op=='geometry':
             from lift2 import lift
             return lift(self.ir(*a[:2]),**{'system_only_gs' if a[2] else 'no_emit_gs':True})

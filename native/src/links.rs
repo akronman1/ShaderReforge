@@ -188,16 +188,9 @@ impl Shader<'_> {
                 }
                 push(&mut model, json!("TESSELLATION_INSTANCING"))
             }
-            let funcs = h.call(
-                "tess",
-                &json!([hs["path"], hashes[2], ds["path"], hashes[3]]),
-            )?;
-            need(
-                funcs[0] == funcs[1],
-                "tessellation patch constant interface mismatch",
-            )?;
-            result["progHull"] = funcs[2].clone();
-            result["progDomain"] = funcs[3].clone();
+            let (hull, domain) = crate::lift2::tess_research::programs(hs, ds)?;
+            result["progHull"] = hull;
+            result["progDomain"] = domain;
             push(&mut result["models"], model);
             return Ok(result);
         }

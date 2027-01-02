@@ -159,72 +159,30 @@ fn parse_record(raw: &[u8]) -> Option<(V, &'static str, usize, usize)> {
         len,
     ))
 }
-fn records(host: Bridge, unity: &V, slot: &V, errors: &mut Vec<V>) -> R<Vec<Record>> {
-    host.call("slot", &json!([unity, slot]))?;
+fn records(
+    source: &mut gpu_programs::segments::Source<'_>,
+    pool: &rayon::ThreadPool,
+    slot: &V,
+    errors: &mut Vec<V>,
+) -> Vec<Record> {
     let mut out = Vec::new();
-    loop {
-        let bytes = match host.bytes("record", &V::Null) {
-            Ok(b) => b,
-            Err(e) => {
-                errors.push(json!({"platform":slot,"error":e}));
-                break;
-            }
-        };
-        if bytes.is_empty() {
-            break;
-        }
-        let mut p = Input(&bytes);
-        let slot = p.u32().map_err(|_| "missing slot")? as u32;
-        let index = p.u32().map_err(|_| "missing blob index")?;
-        let segment = p.u32().map_err(|_| "missing segment")?;
-        let raw = p.0.to_vec();
-        let (header, fmt, offset, length) = if let Some((h, f, o, n)) = parse_record(&raw) {
-            (h, f.to_string(), o, n)
-        } else if gpu_programs::unpack(&raw).is_ok() {
-            let packet = host.call("fallback_record", &V::Null)?;
-            let mut h = packet[0].clone();
-            h["payload_offset"] = packet[2].clone();
-            let tail = h["wrapper_tail_bytes"]
-                .as_u64()
-                .ok_or("missing wrapper size")? as usize;
-            let code = h["code_size"].as_u64().ok_or("missing program size")? as usize;
-            let start = raw
-                .len()
-                .checked_sub(tail)
-                .and_then(|n| n.checked_sub(code.checked_next_multiple_of(4)?))
-                .ok_or("invalid program size")?;
-            (
-                h,
-                text(&packet[1]).into(),
-                start + packet[2].as_u64().unwrap_or(0) as usize,
-                packet[3].as_u64().unwrap_or(0) as usize,
-            )
-        } else {
-            (V::Null, "ERROR".into(), 0, 0)
-        };
-        if offset > raw.len() || length > raw.len() - offset {
-            return Err("invalid program range".into());
-        }
+    let result = source.visit(pool, slot, |slot, index, segment, raw| {
+        let (header, fmt, offset, length) = parse_record(raw).unwrap_or((V::Null, "ERROR", 0, 0));
         out.push(Record {
             slot,
             index,
             segment,
-            raw,
+            raw: raw.to_vec(),
             header,
-            fmt,
+            fmt: fmt.to_owned(),
             offset,
             length,
         });
+    });
+    if let Err(e) = result {
+        errors.push(json!({"platform":slot,"error":e}));
     }
-    Ok(out)
-}
-fn hex(data: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(data.len() * 2);
-    for b in data {
-        write!(s, "{b:02x}").unwrap()
-    }
-    s
+    out
 }
 fn parameters(md: &V, rows: &[Record]) -> HashSet<usize> {
     let code: HashMap<_, _> = rows
@@ -299,7 +257,7 @@ pub(crate) fn hlsl(packet: &[u8], names: &V) -> Option<(V, String)> {
         std::str::from_utf8(p.0).ok()?.to_string(),
     ))
 }
-fn windows(v: &V) -> bool {
+pub(crate) fn windows(v: &V) -> bool {
     matches!(
         v.as_str().unwrap_or(&v.to_string()).rsplit('.').next(),
         Some("5" | "19" | "StandaloneWindows" | "StandaloneWindows64")
@@ -551,13 +509,19 @@ impl Session {
         let mut errors = Vec::new();
         let mut rows = Vec::new();
         let mut seen = HashSet::new();
-        self.host.call("segments", &V::Null)?;
+        let blob = self.host.bytes("shader_blob", &V::Null)?;
+        let mut source = gpu_programs::segments::Source {
+            metadata: &md,
+            unity,
+            blob: &blob,
+            budget: Default::default(),
+        };
         for &slot in &excluded {
             if !seen.insert(slot) {
                 continue;
             }
             let mut failures = Vec::new();
-            for r in records(self.host, unity, slot, &mut failures)? {
+            for r in records(&mut source, &self.pool, slot, &mut failures) {
                 self.gpu(&loc, name, &r, true)?;
             }
             for failure in failures {
@@ -567,10 +531,10 @@ impl Session {
                 )
             }
         }
-        self.host.call("segments", &V::Null)?;
+        source.budget = Default::default();
         let mut hashes = HashSet::new();
         for slot in &slots {
-            let records = records(self.host, unity, slot, &mut errors)?;
+            let records = records(&mut source, &self.pool, slot, &mut errors);
             let params = if modern && d3d {
                 parameters(&md, &records)
             } else {
@@ -588,9 +552,7 @@ impl Session {
                         json!({"format":"PARAMETERS_UNDECODED","file":file}),
                     );
                 } else if r.fmt == "ERROR" {
-                    let reason = self
-                        .host
-                        .call("fallback_record", &json!(hex(&r.raw)))
+                    let reason = gpu_programs::unpack_checked(&r.raw)
                         .err()
                         .unwrap_or_else(|| "invalid program header".into());
                     update(&mut entry, json!({"format":"ERROR","error":reason}));
@@ -629,10 +591,7 @@ impl Session {
             && windows(platform)
             && (platforms == [json!(4)] || supported && md["platforms"] == json!([4, 15, 18]))
         {
-            match self.host.call(
-                "modern",
-                &json!({"entries":rows,"unity":unity,"platform":platform,"probe":probe}),
-            ) {
+            match crate::binding_map::build(&md, &rows, &self.root, unity, platform, probe) {
                 Ok(result) => {
                     vv = result;
                     let mut decoded = HashSet::new();
@@ -966,7 +925,7 @@ pub fn run(host: Bridge, mut options: V) -> R<V> {
         let reason = if !row[4].is_null() {
             row[4].clone()
         } else if !explicit {
-            host.call("selection", &json!(name))?
+            json!(crate::selection::reason(name, &s.options))
         } else {
             V::Null
         };

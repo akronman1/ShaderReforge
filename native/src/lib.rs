@@ -1,5 +1,6 @@
 //! Windows x64 compute routines and file-based analysis/export pipelines.
 mod assemble;
+mod binding_map;
 mod dependency_graph;
 mod dxbc;
 mod export;
@@ -15,8 +16,11 @@ mod program;
 mod project_export;
 mod reconstruct;
 mod render;
+mod sampler_research;
+mod selection;
 mod shader_decompiler;
 mod stage;
+mod switch_lowering;
 mod transform;
 mod unity_reader;
 mod variant_export;

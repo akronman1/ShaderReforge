@@ -4,6 +4,7 @@
     "0503a9fa4efc481caeba57d4c7d5ab8e": "Assets/ShaderReforge/Editor/RecoveryDashboard.cs",
     "17db213097e6469dbbf4626caefe67b4": "Assets/ShaderReforge/Core/native_bridge.py",
     "18f1004d91677a2418b234c373dc1331": "Assets/ShaderReforge/Core/sampler_research.py",
+    "2c0ac628edf24e9caa1fcac1ad2d5826": "Assets/ShaderReforge/Core/unity_builtins.json",
     "2e9f463f129c8ae44a37dcc67d0740f3": "Assets/ShaderReforge/THIRD_PARTY_NOTICES.md",
     "31140802e0a6a9e4bb842326c292babb": "Assets/ShaderReforge/Core/shaderreforge.py",
     "345201f685cf4a5d93111e1f6fd8c597": "Assets/ShaderReforge/Core/parallel_jobs.py",
@@ -192,8 +193,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/pipeline_bridge.py",
-      "sha256": "9fcc027e6ad04412f77b54a6cda887f9b521a4170682a216a4010f7fa01e8a5c",
-      "size": 14699
+      "sha256": "c1da6a7aeff8956649a4279d8a6c7b319702a68956c564227955ff620d1ff425",
+      "size": 12439
     },
     {
       "path": "Assets/ShaderReforge/Core/pipeline_bridge.py.meta",
@@ -262,8 +263,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/selection.py",
-      "sha256": "dac8bfeff70900a446314d286ab72cc0fa089d3e2a9630ac1d06b0db48eeb8d4",
-      "size": 12131
+      "sha256": "ecd9c3cc6483ccce21e63151286e7528da3a70bdcad110723dccf55e21d97a70",
+      "size": 1165
     },
     {
       "path": "Assets/ShaderReforge/Core/selection.py.meta",
@@ -321,9 +322,19 @@
       "size": 155
     },
     {
+      "path": "Assets/ShaderReforge/Core/unity_builtins.json",
+      "sha256": "28778363ba5995b334e90a5e1c3150178cf482d3dc98650133a64f42977aad45",
+      "size": 11309
+    },
+    {
+      "path": "Assets/ShaderReforge/Core/unity_builtins.json.meta",
+      "sha256": "d82b3433c98af4771b1b5deeddbb4520a4d705a1fa248bf80582447dc9a27a38",
+      "size": 158
+    },
+    {
       "path": "Assets/ShaderReforge/Core/unity_reader.py",
-      "sha256": "bc4f1a16dcca40f67b517ed282d990099cc849d250acb65c49423e6e36b385e9",
-      "size": 42262
+      "sha256": "161ac65a4d01ed57f292ff721ccae7aadcdb802110f5979145335a3f06c68204",
+      "size": 49490
     },
     {
       "path": "Assets/ShaderReforge/Core/unity_reader.py.meta",

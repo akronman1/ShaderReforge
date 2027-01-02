@@ -36,7 +36,7 @@ pub(crate) fn keywords(names: &HashMap<i64, String>, sp: &V) -> Vec<String> {
     }
     out
 }
-fn flags(parsed: &V) -> R<Vec<u8>> {
+pub(crate) fn flags(parsed: &V) -> R<Vec<u8>> {
     let names = list(&parsed["m_KeywordNames"]);
     let raw = &parsed["m_KeywordFlags"];
     let values = if raw.is_object() {

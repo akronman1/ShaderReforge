@@ -1,5 +1,6 @@
-//! Serialized program tables and payload identification. Return spans into
-//! Python-owned buffers so segment decompression and quotas stay shared.
+//! Serialized program tables and payload identification.
+#[path = "segments.rs"]
+pub(crate) mod segments;
 use crate::transform::{Input, ResultBytes};
 const MAX: usize = 32 << 20;
 fn put(out: &mut Vec<u8>, n: usize) {
@@ -38,13 +39,17 @@ pub fn table(bytes: &[u8]) -> ResultBytes {
 }
 
 pub fn unpack(bytes: &[u8]) -> ResultBytes {
+    unpack_checked(bytes).map_err(|_| ())
+}
+pub(crate) fn unpack_checked(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut p = Input(bytes);
-    let version = p.u32()?;
+    let version = p.u32().map_err(|_| "truncated program wrapper")?;
     if !(201509030..=209912310).contains(&version) {
-        return Err(());
+        return Err(format!("unknown program header {}", version as i32));
     }
-    let gpu = p.u32()?;
-    p.take(if version >= 201608170 { 16 } else { 12 })?;
+    let gpu = p.u32().map_err(|_| "truncated program wrapper")?;
+    p.take(if version >= 201608170 { 16 } else { 12 })
+        .map_err(|_| "truncated program wrapper")?;
     let mut out = Vec::new();
     put(&mut out, version);
     put(&mut out, gpu);
@@ -53,28 +58,32 @@ pub fn unpack(bytes: &[u8]) -> ResultBytes {
         let count = if local && !(201806140..202012090).contains(&version) {
             0
         } else {
-            p.u32()?
+            p.u32().map_err(|_| "truncated program wrapper")?
         };
         if count > 8192 {
-            return Err(());
+            return Err("invalid shader keyword count".into());
         }
         put(&mut out, count);
         for _ in 0..count {
-            let len = p.u32()?;
+            let len = p.u32().map_err(|_| "truncated program wrapper")?;
             if len > 1_000_000 {
-                return Err(());
+                return Err("invalid shader keyword length".into());
             }
-            budget = budget.checked_sub(len + 64).ok_or(())?;
+            budget = budget
+                .checked_sub(len + 64)
+                .ok_or("shader keyword budget exceeded")?;
             put(&mut out, len);
-            out.extend(p.take(len)?);
-            p.take((4 - len % 4) % 4)?;
+            out.extend(p.take(len).map_err(|_| "truncated shader keyword")?);
+            p.take((4 - len % 4) % 4)
+                .map_err(|_| "truncated program wrapper")?;
         }
     }
-    let len = p.u32()?;
+    let len = p.u32().map_err(|_| "truncated program wrapper")?;
     put(&mut out, bytes.len() - p.0.len());
     put(&mut out, len);
-    p.take(len)?;
-    p.take((4 - len % 4) % 4)?;
+    p.take(len).map_err(|_| "truncated program wrapper")?;
+    p.take((4 - len % 4) % 4)
+        .map_err(|_| "truncated program wrapper")?;
     put(&mut out, p.0.len());
     Ok(out)
 }
@@ -227,8 +236,7 @@ fn metal(s: &[u8]) -> bool {
         start == 0 && len == 0 || start >= 88 && start <= size && len <= size - start
     })
 }
-// ASCII equivalent of the GLSL ES version directive. Non-ASCII text
-// delegates to Python for Unicode whitespace and word boundaries.
+// Fast path for ASCII GLSL ES version directives.
 fn es(line: &str) -> bool {
     let Some(rest) = line.trim_start().strip_prefix("#version") else {
         return false;
@@ -280,7 +288,18 @@ pub(crate) fn identify(s: &[u8], gpu: usize) -> Option<(usize, usize, usize)> {
                 .any(|k| src.contains(k))
         {
             if !src.is_ascii() || src.contains(['\x0b', '\x1c', '\x1d', '\x1e', '\x1f']) {
-                return None;
+                static ES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r"(?m)^\s*#version\s+(?:100\b|\d+\s+es\b)").unwrap()
+                });
+                return Some((
+                    if matches!(gpu, 2..=5) || ES.is_match(src) {
+                        6
+                    } else {
+                        7
+                    },
+                    0,
+                    n,
+                ));
             }
             return Some((
                 if matches!(gpu, 2..=5)

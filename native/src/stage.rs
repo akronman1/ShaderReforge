@@ -1193,18 +1193,11 @@ impl Shader<'_> {
                 )?;
                 verify_bool(bindings, &h.call("operands", &json!(path))?)?;
             }
-            let lower = |s: &str| -> R<String> {
-                if s.contains("switch") {
-                    Ok(text(&h.call("lower", &json!(s))?).to_owned())
-                } else {
-                    Ok(s.to_owned())
-                }
-            };
             if tess && matches!(stage, "progHull" | "progDomain") {
                 let funcs = &special[stage];
                 for pair in list(&funcs[0]) {
                     code.push(branch.source(
-                        &lower(text(&pair[1]))?,
+                        &crate::switch_lowering::lower(text(&pair[1])),
                         v,
                         layouts,
                         text(&pair[0]),
@@ -1231,16 +1224,8 @@ impl Shader<'_> {
             } else {
                 let path =
                     reference(&p.root, &info["file"]).map_err(|_| "sampler DXBC unavailable")?;
-                h.call(
-                    "inline",
-                    &json!([
-                        path,
-                        key,
-                        samplers,
-                        bindings,
-                        self.row["unity_version"],
-                        self.modern
-                    ]),
+                crate::sampler_research::inline(
+                    &path, key, samplers, bindings, &self.row["unity_version"], self.modern,
                 )?
             };
             let sam = &inline["slots"];
@@ -1297,7 +1282,7 @@ impl Shader<'_> {
                 Some(s) => s.to_owned(),
                 None => self.candidate(info, key, fp64)?,
             };
-            code.push(branch.source(&lower(&src)?, v, layouts, prefix, sam, true)?);
+            code.push(branch.source(&crate::switch_lowering::lower(&src), v, layouts, prefix, sam, true)?);
         }
         self.diagnostic =
             json!({"phase":"merged_declarations","subshader":si,"passIndex":pi,"keywords":keys});

@@ -151,9 +151,14 @@ impl Project {
         let mut item = json!({"original":row["name"],"folder":basename(key)?});
         let result = (|| -> R<()> {
             if modern {
-                s.vv = self.host.call(
-                    "modern",
-                    &json!([key, row["unity_version"], row["build_target"]]),
+                let entries = read(&self.root.join(key).join("program_index.json"))?;
+                s.vv = crate::binding_map::build(
+                    &s.md,
+                    list(&entries),
+                    &self.root,
+                    &row["unity_version"],
+                    &row["build_target"],
+                    flag(&self.opts["probe"]),
                 )?;
                 item["experimentalModern"] = json!(true);
             } else {
@@ -457,7 +462,7 @@ impl Shader<'_> {
                 &pass,
                 qualified,
                 sparse,
-                &p.inventory["runtime"],
+                crate::selection::runtime(),
             )?
         };
         if kind == "Dependency" && self.diagnostic["slot"].is_string() {
@@ -688,6 +693,7 @@ pub(crate) fn run(host: Bridge, opts: V) -> R<V> {
             target.display()
         ),
     )?;
+    crate::sampler_research::validate_calibration(&report["shaders"])?;
     let mut inventory = host.call(
         "inventory",
         &json!({"namespace":namespace,"target":target,"stage":staged,

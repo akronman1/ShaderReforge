@@ -1,5 +1,9 @@
 //! Bounded UnityFS directory, SerializedFile metadata and TypeTree decoding.
 //! Offsets are relative to the supplied slice. No input survives the call.
+#[path = "bundle.rs"]
+mod bundle;
+#[path = "objects.rs"]
+mod objects;
 use std::{
     collections::{HashMap, HashSet},
     io::Write,
@@ -258,7 +262,7 @@ fn serialized(data: &[u8], mut args: Cursor) -> Option<Vec<u8>> {
 }
 
 // Preorder schema. end is the first row after this subtree, key is an
-// already JSON-quoted field name. Only the Python bridge generates plans.
+// already JSON-quoted field name. Both reader paths share the plan format.
 struct Field<'a> {
     op: u8,
     flags: u8,
@@ -444,6 +448,7 @@ pub unsafe extern "C" fn sr_unity_v1(
             1 if n <= 32 * MIB => directory(data, args),
             2 => serialized(data, args),
             3 => decode(data, args),
+            4 if n <= OUTPUT => objects::registry(data),
             _ => None,
         }?;
         (out.len() <= OUTPUT).then(|| send(out.as_ptr(), out.len()))

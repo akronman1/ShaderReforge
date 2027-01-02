@@ -13,6 +13,8 @@ macro_rules! check {
         }
     };
 }
+#[path = "tess_research.rs"]
+pub(crate) mod tess_research;
 #[path = "gpu_extract.rs"]
 pub(crate) mod gpu_extract;
 
