@@ -175,6 +175,10 @@ def grouped_declarations(decls,layouts,used_builtins=(),custom_instancing=None,i
         lines.extend(['#if !defined(UNITY_INSTANCING_ENABLED) || UNITY_INSTANCED_ARRAY_SIZE != 2', '#error FACS custom instancing layout not qualified', '#endif', 'UNITY_INSTANCING_BUFFER_START('+suffix+')'])
         lines.extend('    UNITY_DEFINE_INSTANCED_PROP('+typ+', '+n+')' for _,n,typ in fields)
         lines.append('UNITY_INSTANCING_BUFFER_END('+suffix+')')
+    if groups and all(cb not in decls and cb not in BUILTIN for cb in groups):
+        emitted = native_bridge.grouped_buffers(groups)
+        if emitted is not None:
+            return lines + emitted
     for cb,items in sorted(groups.items()):
         need(cb not in decls and cb not in BUILTIN,'buffer name conflicts with variable '+cb)
         lines.append('cbuffer '+cb+' {');end=0
@@ -631,8 +635,15 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
                 if j not in covered:h.append(f'    if (index == {j}u) value = uint4('+', '.join('asuint('+x+')' if x is not None else '0u' for x in slot)+');')
             h+=['    return value;','}'];helpers[i]='\n'.join(h)
         return f'{prefix}ReadCB{i}({base}u + {expr})'
-    src=re.sub(r'^cbuffer facs_cb\d+[^\n]*\n','',src,flags=re.M)
-    src=re.sub(r'\bfacs_b(\d+)\[(\d+)\]',reg,src)
+    rewritten = None
+    if not bound_custom and not bound_split:
+        rewritten = native_bridge.constant_reads(
+            src, names, bound_instancing, bound_uniform, bound_lightmap, bound_sh)
+    if rewritten is not None:
+        src = rewritten
+    else:
+        src=re.sub(r'^cbuffer facs_cb\d+[^\n]*\n','',src,flags=re.M)
+        src=re.sub(r'\bfacs_b(\d+)\[(\d+)\]',reg,src)
     src=re.sub(r'\bfacs_b(\d+)\[\((\d+)u \+ (\([^\[\]\n]+?\)\.x)\)\]',dynamic,src)
     need(not re.search(r'\bfacs_b\d+\b',src),'dynamic/unresolved constant indexing')
     tex={};sam={}
@@ -648,22 +659,30 @@ def stage_source(src,variant,prefix,decls,layouts=None,used_builtins=None,bool_v
             i=b.get('m_Index');n=b.get('resolved_name')
             need(isinstance(i,int) and i>=0 and i not in buffer_names,'invalid/duplicate buffer binding')
             buffer_names[i]=n
-    def texture(m):
-        typ,i=m.groups();i=int(i)
+    def texture(typ,i):
+        i=int(i)
         if typ.startswith(('Buffer<','StructuredBuffer<','ByteAddressBuffer')):
             need(i in buffer_names and i not in tex,'unknown or ambiguous buffer t'+str(i))
             tex[i]=identifier(buffer_names[i]);declare(tex[i],typ);return ''
         need(i in tex and i not in buffer_names,'unknown or ambiguous texture t'+str(i));declare(tex[i],typ);return ''
-    def sampler(m):
-        typ,i=m.groups();i=int(i)
+    def sampler(typ,i):
+        i=int(i)
         if i not in sam and inline_samplers and i in inline_samplers:
             need(typ=='SamplerState','inline comparison sampler not qualified')
             sam[i]=inline_samplers[i]
-        need(i in sam,'unknown sampler s'+str(i));declare(sam[i],typ);return '' 
+        need(i in sam,'unknown sampler s'+str(i));declare(sam[i],typ);return ''
     # Re-emit canonical stride structs once for the entire stage combination.
-    src=re.sub(r'^struct facs_struct\d+ \{[^\n]*\};\n','',src,flags=re.M)
-    src=re.sub(r'^((?:Texture\w+|Buffer)<(?:float|int|uint)4>|StructuredBuffer<facs_struct\d+>|ByteAddressBuffer) facs_t(\d+) : register\(t\d+\);\n',texture,src,flags=re.M)
-    src=re.sub(r'^(Sampler\w+) facs_s(\d+) : register\(s\d+\);\n',sampler,src,flags=re.M)
+    resources = native_bridge.resource_declarations(src)
+    if resources is not None:
+        src, textures, samplers = resources
+        for typ, index in textures:
+            texture(typ, index)
+        for typ, index in samplers:
+            sampler(typ, index)
+    else:
+        src=re.sub(r'^struct facs_struct\d+ \{[^\n]*\};\n','',src,flags=re.M)
+        src=re.sub(r'^((?:Texture\w+|Buffer)<(?:float|int|uint)4>|StructuredBuffer<facs_struct\d+>|ByteAddressBuffer) facs_t(\d+) : register\(t\d+\);\n',lambda m:texture(*m.groups()),src,flags=re.M)
+        src=re.sub(r'^(Sampler\w+) facs_s(\d+) : register\(s\d+\);\n',lambda m:sampler(*m.groups()),src,flags=re.M)
     emitted=native_bridge.hlsl_stage(src,prefix,tex,sam)
     if emitted is not None:
         need(not re.search(r'\bfacs_(?:cb|t|s)\d+\b',emitted),'unresolved texture/sampler')
@@ -867,7 +886,11 @@ def emit_variant_blocks(blocks,dynamic,fog_aliases,sections=None):
     # vertex and fragment source. Never combine or reorder stage bodies.
     if any(len(row)!=5 or list(sum(row,()))!=block for row,(_,block) in zip(sections,blocks)):return legacy
     prefix='SHADERREFORGE_INTERNAL_VARIANT_'
-    if any(prefix in k for keywords,_ in blocks for k in keywords) or any(prefix in str(v) for v in fog_aliases.values()) or any(prefix in line for line in legacy):return legacy
+    if any(prefix in k for keywords,_ in blocks for k in keywords) or any(prefix in str(v) for v in fog_aliases.values()):return legacy
+    factored = native_bridge.factor_sections(selectors, sections)
+    if factored is not None:
+        return factored or legacy
+    if any(prefix in line for line in legacy):return legacy
     # Source-location and counter macros are not safe to move between lines.
     if any(re.search(r'\b__(?:LINE|FILE|COUNTER|INCLUDE_LEVEL)__\b',line) for line in legacy):return legacy
     active=prefix+'ACTIVE'

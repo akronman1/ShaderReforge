@@ -141,3 +141,124 @@ def selectors(blocks,dynamic,aliases):
         packet.extend(struct.pack('<Q',sum(bits.get(k,0) for k in keys)))
     out=transform(5,bytes(packet))
     return None if out is None else out.decode().split('\n')
+
+
+# Project export packets use little-endian u32 lengths. An unavailable
+# operation leaves the original validators and diagnostic messages in charge.
+_U32 = struct.Struct('<I')
+_LIMIT = 64 << 20
+
+
+def _text(packet, value):
+    data = value.encode('utf-8')
+    packet.extend(_U32.pack(len(data)))
+    packet.extend(data)
+
+
+def constant_reads(src, names, instancing, uniform, lightmap, sh):
+    if not _transform or not src.isascii() or len(src) > _LIMIT:
+        return None
+    special = {}
+    for kind, indices in enumerate((instancing, uniform, lightmap, sh), 1):
+        for index in indices:
+            if index in special:
+                return None
+            special[index] = kind
+    packet = bytearray(_U32.pack(len(names)))
+    total = 0
+    for index, slots in names.items():
+        if type(index) is not int or not 0 <= index <= 0xffffffff:
+            return None
+        kind = special.get(index, 0)
+        if kind:
+            slots = {}
+        total += len(slots)
+        if total > 65536:
+            return None
+        packet.extend(struct.pack('<III', index, kind, len(slots)))
+        for j, slot in slots.items():
+            if len(slot) != 4 or not 0 <= j <= 0xffffffff:
+                return None
+            packet.extend(_U32.pack(j))
+            for component in slot:
+                _text(packet, component or '')
+            if len(packet)+len(src) > _LIMIT:
+                return None
+    packet.extend(src.encode('ascii'))
+    result = transform(8, bytes(packet))
+    return None if result is None else result.decode('utf-8')
+
+
+def grouped_buffers(groups):
+    if not _transform or not groups:
+        return None
+    packet = bytearray(_U32.pack(len(groups)))
+    for cb, items in groups.items():
+        _text(packet, cb)
+        packet.extend(_U32.pack(len(items)))
+        for off, name, typ in items:
+            if type(off) is not int or not 0 <= off <= 65536:
+                return None
+            packet.extend(_U32.pack(off))
+            _text(packet, name)
+            _text(packet, typ)
+            if len(packet) > _LIMIT:
+                return None
+    result = transform(9, bytes(packet))
+    return None if result is None else result.decode('utf-8')[:-1].split('\n')
+
+
+def factor_sections(selectors, sections):
+    """Intern complete lines. Zero denotes a generated directive in the reply."""
+    if not _transform or not 2 <= len(sections) <= 4096:
+        return None
+    ids = {}
+    lines = [None]
+    packet = bytearray(struct.pack('<II', len(sections), 0))
+    rows = bytearray()
+    for selector, row in zip(selectors, sections):
+        for part in ((selector, *row[0]), *row[1:]):
+            rows.extend(_U32.pack(len(part)))
+            for line in part:
+                index = ids.get(line)
+                if index is None:
+                    if not line.isascii() or len(packet)+len(line) > _LIMIT:
+                        return None
+                    index = ids[line] = len(lines)
+                    lines.append(line)
+                    _text(packet, line)
+                rows.extend(_U32.pack(index))
+            if len(rows)+len(packet) > _LIMIT:
+                return None
+    _U32.pack_into(packet, 4, len(ids))
+    packet.extend(rows)
+    reply = transform(10, bytes(packet))
+    if reply is None:
+        return None
+    result = []
+    pos = 0
+    while pos < len(reply):
+        index = _U32.unpack_from(reply, pos)[0]
+        pos += 4
+        if index:
+            result.append(lines[index])
+        else:
+            size = _U32.unpack_from(reply, pos)[0]
+            pos += 4
+            result.append(reply[pos:pos+size].decode('ascii'))
+            pos += size
+    return result
+
+
+def resource_declarations(src):
+    if not _transform or not src.isascii() or len(src) > _LIMIT:
+        return None
+    packet = transform(11, src.encode('ascii'))
+    if packet is None:
+        return None
+    end = _U32.unpack_from(packet)[0]
+    textures, samplers = [], []
+    for line in packet[4:end].decode('ascii').splitlines():
+        target = textures if line[0] == 't' else samplers
+        target.append(line[1:].split(' '))
+    return packet[end:].decode('ascii'), textures, samplers

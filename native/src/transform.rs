@@ -43,6 +43,10 @@ pub unsafe extern "C" fn sr_transform_v1(
         5 => crate::hlsl::selectors(input),
         6 => crate::lift2::lift(input),
         7 => crate::lift2::operand(input),
+        8 => crate::project_export::constants(input),
+        9 => crate::project_export::buffers(input),
+        10 => crate::project_export::variants(input),
+        11 => crate::project_export::resources(input),
         _ => Err(()),
     });
     if let Ok(Ok(out)) = result {

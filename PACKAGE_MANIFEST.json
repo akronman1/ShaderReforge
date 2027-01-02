@@ -171,8 +171,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/native_bridge.py",
-      "sha256": "1fd5189e78802effdc2e9fc881c79500a0205cca60bf697457b1c9fb1007cd2c",
-      "size": 4833
+      "sha256": "ba95f262d15cd6b2c0b46a5522d6bff8de2de7062b177aafd7571907851c22f4",
+      "size": 9015
     },
     {
       "path": "Assets/ShaderReforge/Core/native_bridge.py.meta",
@@ -191,8 +191,8 @@
     },
     {
       "path": "Assets/ShaderReforge/Core/project_export.py",
-      "sha256": "3b41fdaa49efaaf1ef2b39ba8365f083313c684b99c4bbcc1c061a1ff03913e7",
-      "size": 122502
+      "sha256": "87470809808596cfdcec8284c529fdda0e47df6fdebfc10e291555983e5ad7d1",
+      "size": 123428
     },
     {
       "path": "Assets/ShaderReforge/Core/project_export.py.meta",
