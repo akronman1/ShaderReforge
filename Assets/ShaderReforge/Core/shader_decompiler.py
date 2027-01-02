@@ -150,6 +150,9 @@ def _decode_program(path,data,save_ir,packet=None):
 
 
 def run(args):
+    import pipeline_bridge
+    if pipeline_bridge.enabled():
+        return pipeline_bridge.analyze_bundle(args, VERSION)
     # External backends use an ordered attempt limit and their own subprocesses.
     workers=1 if args.decompiler or args.fxc else getattr(args,'workers',1)
     with worker_pool(workers) as pool:

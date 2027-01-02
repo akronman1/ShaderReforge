@@ -1,5 +1,36 @@
 use crate::{dxbc, hlsl, variants};
 
+#[test]
+fn stencil_face_overrides_are_unambiguous() {
+    use crate::render::stencil;
+    use serde_json::json;
+    let mut state = json!({
+        "fogMode":-1,
+        "stencilRef":{"name":"_Stencil"},
+        "stencilOp":{"comp":{"val":3.0}},
+        "stencilOpBack":{"pass":{"val":2}}
+    });
+    assert_eq!(
+        stencil(&state).unwrap(),
+        json!([
+            "Stencil {",
+            " Ref [_Stencil]",
+            " ReadMask 255",
+            " WriteMask 255",
+            " Comp Equal",
+            " PassBack Replace",
+            "}"
+        ])
+    );
+    state["stencilOpBack"]["comp"] = json!({"val":4});
+    assert_eq!(
+        stencil(&state).unwrap_err(),
+        "ambiguous common and face stencil state"
+    );
+    state["fogMode"] = json!(2);
+    assert_eq!(stencil(&state).unwrap_err(), "explicit fog state");
+}
+
 fn words(items: &[u32]) -> Vec<u8> {
     items.iter().flat_map(|x| x.to_le_bytes()).collect()
 }

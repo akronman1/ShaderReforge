@@ -1,0 +1,365 @@
+{
+  "BUILTIN": {
+    "unity_ObjectToWorld": "float4x4",
+    "unity_WorldToObject": "float4x4",
+    "UNITY_MATRIX_VP": "float4x4",
+    "UNITY_MATRIX_V": "float4x4",
+    "UNITY_MATRIX_P": "float4x4",
+    "unity_CameraProjection": "float4x4",
+    "_WorldSpaceCameraPos": "float3",
+    "_Time": "float4",
+    "_SinTime": "float4",
+    "_CosTime": "float4",
+    "unity_DeltaTime": "float4",
+    "_ScreenParams": "float4",
+    "_ProjectionParams": "float4",
+    "_ZBufferParams": "float4",
+    "unity_OrthoParams": "float4",
+    "unity_WorldTransformParams": "float4",
+    "unity_SHAr": "float4",
+    "unity_SHAg": "float4",
+    "unity_SHAb": "float4",
+    "unity_SHBr": "float4",
+    "unity_SHBg": "float4",
+    "unity_SHBb": "float4",
+    "unity_SHC": "float4",
+    "unity_LightmapST": "float4",
+    "unity_DynamicLightmapST": "float4",
+    "unity_FogColor": "float4",
+    "unity_FogParams": "float4",
+    "unity_SpecCube0_HDR": "float4",
+    "unity_SpecCube1_HDR": "float4",
+    "unity_SpecCube0_BoxMin": "float4",
+    "unity_SpecCube0_BoxMax": "float4",
+    "unity_SpecCube0_ProbePosition": "float4",
+    "unity_SpecCube1_BoxMin": "float4",
+    "unity_SpecCube1_BoxMax": "float4",
+    "unity_SpecCube1_ProbePosition": "float4",
+    "unity_OcclusionMaskSelector": "float4",
+    "unity_4LightPosX0": "float4",
+    "unity_4LightPosY0": "float4",
+    "unity_4LightPosZ0": "float4",
+    "unity_4LightAtten0": "float4",
+    "unity_LightShadowBias": "float4",
+    "_WorldSpaceLightPos0": "float4",
+    "unity_CameraToWorld": "float4x4",
+    "unity_WorldToCamera": "float4x4",
+    "unity_CameraInvProjection": "float4x4",
+    "unity_IndirectSpecColor": "float4",
+    "unity_StereoEyeIndex": "int",
+    "unity_LightColor": "float4[8]",
+    "unity_LightPosition": "float4[8]",
+    "unity_LightAtten": "float4[8]",
+    "unity_SpotDirection": "float4[8]",
+    "unity_CameraWorldClipPlanes": "float4[6]",
+    "unity_WorldToShadow": "float4x4[4]",
+    "_LightPositionRange": "float4",
+    "_LightProjectionParams": "float4",
+    "unity_SpecCube0": "TextureCube<float4>",
+    "unity_SpecCube1": "TextureCube<float4>",
+    "samplerunity_SpecCube0": "SamplerState",
+    "unity_Lightmap": "Texture2D<float4>",
+    "unity_LightmapInd": "Texture2D<float4>",
+    "samplerunity_Lightmap": "SamplerState",
+    "unity_ShadowMask": "Texture2D<float4>",
+    "samplerunity_ShadowMask": "SamplerState",
+    "unity_DynamicLightmap": "Texture2D<float4>",
+    "unity_DynamicDirectionality": "Texture2D<float4>",
+    "unity_DynamicNormal": "Texture2D<float4>",
+    "samplerunity_DynamicLightmap": "SamplerState",
+    "unity_MatrixInvV": "float4x4",
+    "glstate_lightmodel_ambient": "float4",
+    "unity_ShadowFadeCenterAndType": "float4",
+    "unity_LightShadowData": "float4",
+    "_LightShadowData": "float4",
+    "unity_ShadowSplitSpheres": "float4[4]",
+    "unity_ShadowSplitSqRadii": "float4",
+    "_LightSplitsNear": "float4",
+    "_LightSplitsFar": "float4",
+    "unity_ProbesOcclusion": "float4",
+    "unity_ProbeVolumeWorldToObject": "float4x4",
+    "unity_ProbeVolumeParams": "float4",
+    "unity_ProbeVolumeSizeInv": "float3",
+    "unity_ProbeVolumeMin": "float3",
+    "unity_ProbeVolumeSH": "Texture3D<float4>",
+    "samplerunity_ProbeVolumeSH": "SamplerState",
+    "unity_WorldToLight": "float4x4",
+    "unity_Projector": "float4x4",
+    "unity_ProjectorClip": "float4x4",
+    "unity_NHxRoughness": "Texture2D<float4>",
+    "samplerunity_NHxRoughness": "SamplerState",
+    "unity_VertexLightParams": "int4",
+    "unity_BillboardNormal": "float3",
+    "unity_BillboardTangent": "float3",
+    "unity_BillboardCameraParams": "float4",
+    "unity_BillboardInfo": "float4",
+    "unity_BillboardSize": "float4",
+    "unity_BillboardImageTexCoords": "float4[16]",
+    "unity_LODFade": "float4",
+    "unity_Lightmap_HDR": "float4",
+    "unity_ShadowColor": "float4",
+    "unity_MetaVertexControl": "bool4",
+    "unity_MetaFragmentControl": "bool4",
+    "unity_OneOverOutputBoost": "float",
+    "unity_MaxOutputValue": "float",
+    "unity_UseLinearSpace": "float"
+  },
+  "EXPLICIT_BUILTIN": {
+    "unity_WorldToLight": "float4x4",
+    "unity_Projector": "float4x4",
+    "unity_ProjectorClip": "float4x4",
+    "unity_NHxRoughness": "Texture2D<float4>",
+    "samplerunity_NHxRoughness": "SamplerState",
+    "unity_VertexLightParams": "int4"
+  },
+  "META_BUILTINS": [
+    "unity_MaxOutputValue",
+    "unity_MetaFragmentControl",
+    "unity_MetaVertexControl",
+    "unity_OneOverOutputBoost",
+    "unity_UseLinearSpace"
+  ],
+  "META_BOOL_OFFSETS": {
+    "unity_MetaVertexControl": 0,
+    "unity_MetaFragmentControl": 16
+  },
+  "PROBE_LAYOUT": {
+    "unity_ProbeVolumeParams": [
+      0,
+      "float4"
+    ],
+    "unity_ProbeVolumeWorldToObject": [
+      16,
+      "float4x4"
+    ],
+    "unity_ProbeVolumeSizeInv": [
+      80,
+      "float3"
+    ],
+    "unity_ProbeVolumeMin": [
+      96,
+      "float3"
+    ]
+  },
+  "PROBE_DECLS": [
+    "samplerunity_ProbeVolumeSH",
+    "unity_ProbeVolumeMin",
+    "unity_ProbeVolumeParams",
+    "unity_ProbeVolumeSH",
+    "unity_ProbeVolumeSizeInv",
+    "unity_ProbeVolumeWorldToObject"
+  ],
+  "PROBE_INCLUDE": [
+    "#if !UNITY_LIGHT_PROBE_PROXY_VOLUME",
+    "Texture3D<float4> unity_ProbeVolumeSH;",
+    "SamplerState samplerunity_ProbeVolumeSH;",
+    "cbuffer UnityProbeVolume {",
+    " float4 unity_ProbeVolumeParams : packoffset(c0);",
+    " float4x4 unity_ProbeVolumeWorldToObject : packoffset(c1);",
+    " float3 unity_ProbeVolumeSizeInv : packoffset(c5);",
+    " float3 unity_ProbeVolumeMin : packoffset(c6);",
+    "};",
+    "#endif"
+  ],
+  "ALIASES": {
+    "unity_MatrixVP": "UNITY_MATRIX_VP",
+    "unity_MatrixV": "UNITY_MATRIX_V",
+    "glstate_matrix_projection": "UNITY_MATRIX_P"
+  },
+  "META_SCALARS": [
+    "unity_MaxOutputValue",
+    "unity_OneOverOutputBoost",
+    "unity_UseLinearSpace"
+  ],
+  "POINT_SHADOW_OFFSETS": {
+    "_LightPositionRange": 16,
+    "_LightProjectionParams": 32
+  },
+  "BILLBOARD_FIELDS": {
+    "UnityBillboardPerCamera": [
+      48,
+      [
+        [
+          "unity_BillboardNormal",
+          0,
+          3,
+          0
+        ],
+        [
+          "unity_BillboardTangent",
+          16,
+          3,
+          0
+        ],
+        [
+          "unity_BillboardCameraParams",
+          32,
+          4,
+          0
+        ]
+      ]
+    ],
+    "UnityBillboardPerBatch": [
+      288,
+      [
+        [
+          "unity_BillboardInfo",
+          0,
+          4,
+          0
+        ],
+        [
+          "unity_BillboardSize",
+          16,
+          4,
+          0
+        ],
+        [
+          "unity_BillboardImageTexCoords",
+          32,
+          4,
+          16
+        ]
+      ]
+    ]
+  },
+  "BILLBOARD_LAYOUT": {
+    "unity_BillboardNormal": [
+      "UnityBillboardPerCamera",
+      48,
+      0,
+      3,
+      0
+    ],
+    "unity_BillboardTangent": [
+      "UnityBillboardPerCamera",
+      48,
+      16,
+      3,
+      0
+    ],
+    "unity_BillboardCameraParams": [
+      "UnityBillboardPerCamera",
+      48,
+      32,
+      4,
+      0
+    ],
+    "unity_BillboardInfo": [
+      "UnityBillboardPerBatch",
+      288,
+      0,
+      4,
+      0
+    ],
+    "unity_BillboardSize": [
+      "UnityBillboardPerBatch",
+      288,
+      16,
+      4,
+      0
+    ],
+    "unity_BillboardImageTexCoords": [
+      "UnityBillboardPerBatch",
+      288,
+      32,
+      4,
+      16
+    ]
+  },
+  "RAW_INSTANCING_LAYOUT": {
+    "unity_SHAr": [
+      "UnityLighting",
+      768,
+      624
+    ],
+    "unity_SHAg": [
+      "UnityLighting",
+      768,
+      640
+    ],
+    "unity_SHAb": [
+      "UnityLighting",
+      768,
+      656
+    ],
+    "unity_SHBr": [
+      "UnityLighting",
+      768,
+      672
+    ],
+    "unity_SHBg": [
+      "UnityLighting",
+      768,
+      688
+    ],
+    "unity_SHBb": [
+      "UnityLighting",
+      768,
+      704
+    ],
+    "unity_SHC": [
+      "UnityLighting",
+      768,
+      720
+    ],
+    "unity_LightmapST": [
+      "UnityLightmaps",
+      32,
+      0
+    ],
+    "unity_DynamicLightmapST": [
+      "UnityLightmaps",
+      32,
+      16
+    ]
+  },
+  "INSTANCING_REMAP": [
+    "unity_DynamicLightmapST",
+    "unity_LODFade",
+    "unity_LightmapST",
+    "unity_ObjectToWorld",
+    "unity_ProbesOcclusion",
+    "unity_RenderingLayer",
+    "unity_SHAb",
+    "unity_SHAg",
+    "unity_SHAr",
+    "unity_SHBb",
+    "unity_SHBg",
+    "unity_SHBr",
+    "unity_SHC",
+    "unity_WorldToObject"
+  ],
+  "guards": {
+    "FACSInstancingDualLOD": [
+      "#if !defined(UNITY_USE_LODFADE_ARRAY) || !defined(UNITY_INSTANCING_SUPPORT_FLEXIBLE_ARRAY_SIZE) || UNITY_WORLDTOOBJECTARRAY_CB != 0 || defined(UNITY_USE_RENDERINGLAYER_ARRAY)",
+      "#error FACS two-matrix LOD layout not available",
+      "#endif"
+    ],
+    "FACSInstancingLOD": [
+      "#if !defined(UNITY_USE_LODFADE_ARRAY) || !defined(UNITY_INSTANCING_SUPPORT_FLEXIBLE_ARRAY_SIZE) || UNITY_WORLDTOOBJECTARRAY_CB != 1 || defined(UNITY_USE_RENDERINGLAYER_ARRAY)",
+      "#error FACS SpeedTree LOD instancing layout not available",
+      "#endif"
+    ],
+    "FACSInstancingInverse": [
+      "#if UNITY_WORLDTOOBJECTARRAY_CB != 1",
+      "#error FACS inverse instancing layout not available",
+      "#endif"
+    ],
+    "FACSInstancingPerDraw0Uniform": [
+      "#if !defined(UNITY_ASSUME_UNIFORM_SCALING) || UNITY_WORLDTOOBJECTARRAY_CB != 1 || defined(UNITY_USE_LODFADE_ARRAY) || defined(UNITY_USE_RENDERINGLAYER_ARRAY)",
+      "#error FACS uniform PerDraw0 layout not available",
+      "#endif"
+    ],
+    "FACSInstancingPerDraw2": [
+      "#if !defined(UNITY_USE_LIGHTMAPST_ARRAY) || defined(UNITY_USE_DYNAMICLIGHTMAPST_ARRAY) || defined(UNITY_USE_SHCOEFFS_ARRAYS) || defined(UNITY_USE_PROBESOCCLUSION_ARRAY)",
+      "#error FACS PerDraw2 lightmap-only layout not available",
+      "#endif"
+    ],
+    "FACSInstancingPerDraw2SH": [
+      "#if !defined(UNITY_USE_SHCOEFFS_ARRAYS) || defined(UNITY_USE_LIGHTMAPST_ARRAY) || defined(UNITY_USE_DYNAMICLIGHTMAPST_ARRAY) || defined(UNITY_USE_PROBESOCCLUSION_ARRAY)",
+      "#error FACS PerDraw2 SH-only layout not available",
+      "#endif"
+    ]
+  }
+}

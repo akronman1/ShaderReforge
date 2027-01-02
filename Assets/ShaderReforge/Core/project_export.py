@@ -1537,6 +1537,12 @@ def _shader_job(key):
 
 
 def _export_report(root,project,allow_sparse,output_parent,compatibility,experimental_modern=False,probe_source=False,workers=1):
+    import pipeline_bridge
+    if pipeline_bridge.enabled():
+        try:
+            return pipeline_bridge.export_project(root,project,allow_sparse,output_parent,compatibility,experimental_modern,probe_source,workers)
+        except ValueError as ex:
+            raise Blocked(str(ex)) from ex
     root=Path(root).resolve();project=Path(project).resolve();need((project/'Assets').is_dir() and (project/'ProjectSettings/ProjectVersion.txt').is_file(),'not a Unity project')
     r=json.loads((root/'report.json').read_text(encoding='utf-8'));need(r['status'] in ('EXTRACTED','PARTIAL'),'analysis did not finish')
     calibration=installed_calibration() if any(s.get('unity_version')==SOURCE_VERSION for s in r['shaders']) else None

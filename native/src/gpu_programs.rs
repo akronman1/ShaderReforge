@@ -246,7 +246,7 @@ fn es(line: &str) -> bool {
         && tail.len() != tail.trim_start().len()
         && tail.trim_start().strip_prefix("es").is_some_and(boundary)
 }
-fn identify(s: &[u8], gpu: usize) -> Option<(usize, usize, usize)> {
+pub(crate) fn identify(s: &[u8], gpu: usize) -> Option<(usize, usize, usize)> {
     for (pos, magic) in s[..s.len().min(64)].windows(4).enumerate() {
         if magic == b"DXBC" {
             if let Some((kind, len)) = container(&s[pos..]) {

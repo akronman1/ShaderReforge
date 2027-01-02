@@ -1,13 +1,20 @@
-//! Optional Windows x64 hot paths. No file I/O or retained pointers.
+//! Windows x64 compute routines and file-based analysis/export pipelines.
+mod assemble;
 mod dxbc;
+mod export;
 mod gpu_programs;
 mod hlsl;
 mod lift2;
+mod links;
 mod lzma;
 mod modern_bindings;
+mod pipeline;
 mod pool;
 mod program;
 mod project_export;
+mod render;
+mod shader_decompiler;
+mod stage;
 mod transform;
 mod unity_reader;
 mod variants;

@@ -33,3 +33,5 @@ Public RED_SIM repositories were consulted as external references for keyword de
 The experimental native library uses [lzma-rust2 0.21.0](https://crates.io/crates/lzma-rust2/0.21.0) under Apache-2.0. Cargo resolves this dependency separately. The Unity package does not include the compiled DLL.
 
 The native worker pool uses [Rayon 1.12.0](https://crates.io/crates/rayon/1.12.0), rayon-core, either, crossbeam-deque, crossbeam-epoch and crossbeam-utils. These crates are available under MIT or Apache-2.0. Exact versions are recorded in `native/Cargo.lock`.
+
+The native analysis and export pipelines also use regex 1.13.1 (MIT OR Apache-2.0), serde_json 1.0.149 (MIT OR Apache-2.0), sha2 0.10.9 (MIT OR Apache-2.0) and tempfile 3.26.0 (MIT OR Apache-2.0). Cargo.lock records the full dependency tree.
